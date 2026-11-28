@@ -4687,6 +4687,7 @@ def station_trader_scan(
     ciclo = (2 * rb + rt) * 100.0
     bl    = blacklist or set()
     st    = stats if stats is not None else {}
+    avg_price_period = max(1, int(avg_price_period))   # divisor da janela
 
     st.update({"ordens": len(orders), "estruturas": 0, "fora_estacao": 0,
                "resultado": 0, "ciclo_pct": round(ciclo, 3)})
