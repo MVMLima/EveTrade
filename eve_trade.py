@@ -4563,6 +4563,16 @@ def search_item_catalog(item_cache: dict, query: str = "",
     return results
 
 
+def _mediana(valores: list) -> float:
+    """Mediana sem numpy — base do med7/med30 do station trading."""
+    v = sorted(float(x) for x in valores)
+    n = len(v)
+    if not n:
+        return 0.0
+    m = n // 2
+    return v[m] if n % 2 else (v[m - 1] + v[m]) / 2.0
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 #  STATION TRADER — scanner de station trading sobre o livro de UMA praça
 # ══════════════════════════════════════════════════════════════════════════════
@@ -4584,10 +4594,21 @@ def search_item_catalog(item_cache: dict, query: str = "",
 #      pelo nível de skill — o ESI reporta nível treinado mesmo em Alpha.
 #   5. Unidades limitadas pela profundidade do livro (±3% nas duas pontas) e
 #      pelo giro diário: `supply_units` é a oferta total, não o que se captura.
+#   6. Janela de preço em DIAS CORRIDOS (não em registros): a ESI só publica dia
+#      com negócio, então `hist[-14:]` podia cobrir meses num item fino e inflar
+#      o giro. Banco atrasado cai para os últimos N registros e avisa em `stats`.
+#   7. Estabilidade med7/med30 (0,85–1,20) descarta queda em curso e pico
+#      recente — o que a média de 30 dias sozinha não pega.
+#   8. Ordem de NPC (`duration == 365`) é marcada e filtrável: o preço é piso da
+#      CCP, não spread de jogador.
+#   9. `lucro_dia` = min(compra, captura × giro) × lucro/un — teto de ordenação,
+#      não promessa de retorno.
 #
 #  Campos calculados:
 #   purchase_units     — unidades que cabem no capital, no giro e na profundidade
-#   daily_tradable     — média do volume diário negociado
+#   unid_dia           — unidades/dia assumindo captura de `capture` do giro
+#   lucro_dia          — lucro projetado por dia (ordenação padrão)
+#   daily_tradable     — média do volume diário negociado (por dia corrido)
 #   bvs_ratio          — volume de compra / volume de venda (livro, não contagem)
 #   supply_units       — total à venda na praça
 #   bid_depth/ask_depth— unidades a ±3% do melhor preço de cada ponta
@@ -4595,8 +4616,10 @@ def search_item_catalog(item_cache: dict, query: str = "",
 #   ciclo_pct          — custo do ciclo (2×broker + sales tax) em %
 #   now_buy_price      — melhor compra atual
 #   now_sell_price     — menor venda atual
-#   period_avg_price   — preço médio dos últimos `avg_price_period` registros
-#   avg_price_ref      — média de 30 registros (base da guarda de isca)
+#   period_avg_price   — preço médio da janela configurada
+#   avg_price_ref      — média de 30 dias (base da guarda de isca)
+#   med7/med30/stab    — medianas de 7 e 30 dias e a razão entre elas
+#   npc_top            — melhor preço de alguma ponta é ordem de NPC (365 dias)
 #   now_profit         — lucro líquido por unidade com preços atuais
 #   period_profit      — lucro líquido por unidade com o preço médio do período
 #   item_profit_total  — lucro com purchase_units
@@ -4622,6 +4645,11 @@ def station_trader_scan(
     tax_rate: float | None = None,
     min_cycle_roi: float = 0.0,
     max_price_dev: float = 0.60,
+    # P1
+    stab_min: float = 0.0,
+    stab_max: float = 0.0,
+    exclude_npc: bool = False,
+    capture: float = 0.10,
     # Purchase Volume
     days_of_trade: float = 3.0,
     max_capital: float = 0.0,
@@ -4648,9 +4676,10 @@ def station_trader_scan(
     por item; o cálculo roda em 20 threads.
 
     `stats` (dict opcional) recebe os contadores da triagem: ordens, estruturas,
-    fora_estacao, sem_hist, isca, bvs, volume, margem, roi_ciclo, roi_periodo,
-    p_limites, unidades, lucro, resultado. Serve para a UI dizer o que foi
-    descartado em vez de devolver lista curta sem explicação.
+    fora_estacao, sem_hist, isca, estabilidade, npc, bvs, volume, margem,
+    roi_ciclo, roi_periodo, p_limites, unidades, lucro, resultado, além de
+    `janela` ("dias" ou "registros") e `hist_ultima_data`. Serve para a UI dizer
+    o que foi descartado em vez de devolver lista curta sem explicação.
     """
     rb, rt = _calc_fee_rates(broker_rel, accounting)
     if tax_rate is not None:
@@ -4703,6 +4732,21 @@ def station_trader_scan(
 
     bulk_hist = _db_bulk_load_region(region_id)
 
+    # A janela de preço é em DIAS CORRIDOS. Se o banco estiver atrasado (nenhum
+    # registro dentro da janela), cai para os últimos N registros e diz isso em
+    # `stats` — lista vazia sem explicação é o pior desfecho possível.
+    hoje = datetime.now().date()
+    corte_periodo = (hoje - timedelta(days=avg_price_period)).isoformat()
+    ultima_data = ""
+    for _h in bulk_hist.values():
+        if _h:
+            _d = str(_h[-1].get("date") or "")[:10]
+            if _d > ultima_data:
+                ultima_data = _d
+    modo_dias = bool(ultima_data) and ultima_data >= corte_periodo
+    st["janela"] = "dias" if modo_dias else "registros"
+    st["hist_ultima_data"] = ultima_data
+
     if progress_cb:
         progress_cb(f"Histórico: {len(bulk_hist):,} itens em memória. Analisando...")
 
@@ -4729,20 +4773,43 @@ def station_trader_scan(
         if not hist:
             return "sem_hist"
 
-        # Últimos N registros (o histórico da ESI só tem dia com negócio)
-        hist_p = hist[-avg_price_period:] if len(hist) >= avg_price_period else hist
-        dias = [d for d in hist_p if float(d.get("average") or 0) > 0]
-        if not dias:
+        # ── Janela de preço (dias corridos; registros se o banco está atrasado) ──
+        if modo_dias:
+            prices_p = [float(d["average"]) for d in hist
+                        if str(d.get("date") or "")[:10] >= corte_periodo
+                        and float(d.get("average") or 0) > 0]
+        else:
+            prices_p = [float(d["average"]) for d in hist[-avg_price_period:]
+                        if float(d.get("average") or 0) > 0]
+        if not prices_p:
             return "sem_hist"
-
-        n_p         = len(dias)
-        prices_p    = [float(d["average"]) for d in dias]
+        n_p         = len(prices_p)
         avg_price_p = sum(prices_p) / n_p
-        vols_p      = [float(d.get("volume") or 0) for d in dias]
-        daily_vol   = sum(vols_p) / n_p
 
-        # Guarda de isca: preço contra a própria média de 30 registros
-        ref = [float(d["average"]) for d in hist[-30:] if float(d.get("average") or 0) > 0]
+        # Giro por DIA CORRIDO: dia sem negócio também pesa no denominador —
+        # dividir pelo número de dias com trade inflava o giro do item fino.
+        if modo_dias:
+            vols_p    = [float(d.get("volume") or 0) for d in hist
+                         if str(d.get("date") or "")[:10] >= corte_periodo]
+            daily_vol = sum(vols_p) / float(avg_price_period)
+        else:
+            daily_vol = sum(float(d.get("volume") or 0) for d in hist[-avg_price_period:]) / n_p
+
+        # ── Estabilidade med7/med30 (pega queda em curso e pico recente) ────────
+        # Por REGISTRO, não por dia: item fino tem 2 dias com negócio na semana e
+        # uma janela de 7 dias corridos devolveria amostra vazia em 87% do livro
+        # (medido: 15.713 de ~18 mil itens sem 3 dias na última semana).
+        v7  = [float(d["average"]) for d in hist[-7:]  if float(d.get("average") or 0) > 0]
+        v30 = [float(d["average"]) for d in hist[-30:] if float(d.get("average") or 0) > 0]
+        med7  = _mediana(v7)  if v7  else 0.0
+        med30 = _mediana(v30) if v30 else 0.0
+        stab  = (med7 / med30) if med30 > 0 else 0.0
+        if stab_min > 0 and stab_max > 0:
+            if len(v7) < 3 or len(v30) < 3 or not (stab_min <= stab <= stab_max):
+                return "estabilidade"
+
+        # ── Guarda de isca: preço contra a própria média de 30 dias ─────────────
+        ref = v30
         avg_ref = sum(ref) / len(ref) if ref else avg_price_p
         if max_price_dev and max_price_dev > 0 and avg_ref > 0:
             if buy_max < avg_ref * max_price_dev:
@@ -4750,12 +4817,24 @@ def station_trader_scan(
             if sell_min > avg_ref / max_price_dev:
                 return "isca"
 
+        # ── Ordem de NPC (duration == 365): piso da CCP, não responde ao mercado ──
+        def _npc(o) -> bool:
+            try:
+                return int(float(o.get("duration") or 0)) == 365
+            except (TypeError, ValueError):
+                return False
+        npc_top = _npc(sells[0]) or _npc(buys[0])
+        if exclude_npc and npc_top:
+            return "npc"
+
         if daily_vol < min_daily_tradable:
             return "volume"
 
         # Piso/teto do período — usados só como FILTRO (limit_*), nunca como preço
-        lows  = [float(d["lowest"])  for d in hist_p if float(d.get("lowest")  or 0) > 0]
-        highs = [float(d["highest"]) for d in hist_p if float(d.get("highest") or 0) > 0]
+        base = ([d for d in hist if str(d.get("date") or "")[:10] >= corte_periodo]
+                if modo_dias else hist[-avg_price_period:])
+        lows  = [float(d["lowest"])  for d in base if float(d.get("lowest")  or 0) > 0]
+        highs = [float(d["highest"]) for d in base if float(d.get("highest") or 0) > 0]
         p_low  = min(lows)  if lows  else 0.0
         p_high = max(highs) if highs else 0.0
 
@@ -4813,14 +4892,21 @@ def station_trader_scan(
         if item_profit < min_item_profit:
             return "lucro"
 
+        # Lucro por dia: captura de uma fração do giro (teto de ordenação, não
+        # promessa de retorno) limitada ao que o livro comporta numa posição.
+        unid_dia  = int(min(purchase_units, daily_vol * capture)) if capture > 0 else purchase_units
+        lucro_dia = unid_dia * now_profit_u
+
         price_vs_low  = (sell_min - p_low) / p_low * 100.0 if p_low > 0 else 0.0
         price_vs_high = (sell_min - p_high) / p_high * 100.0 if p_high > 0 else 0.0
 
         risk_flag = ""
-        if now_roi > 60:
+        if npc_top:
+            risk_flag = "⚠ ordem NPC no topo (duration 365)"
+        elif now_roi > 60:
             risk_flag = "⚠ spread alto — confira o livro antes de postar"
-        elif dos > 30:
-            risk_flag = "⚠ D.O.S. alto — giro lento"
+        elif dos > 60:
+            risk_flag = "⚠ D.O.S. alto — 2 meses de oferta no livro"
         elif bvs < 0.5:
             risk_flag = "⚠ mais oferta que demanda"
         elif p_high > 0 and sell_min > p_high * 1.20:
@@ -4835,6 +4921,8 @@ def station_trader_scan(
             "group_name":       info.get("group_name", ""),
             "category_name":    info.get("category_name", ""),
             "purchase_units":   purchase_units,
+            "unid_dia":         unid_dia,
+            "lucro_dia":        round(lucro_dia, 0),
             "daily_tradable":   round(daily_vol, 1),
             "bvs_ratio":        bvs,
             "supply_units":     supply_units,
@@ -4846,6 +4934,10 @@ def station_trader_scan(
             "now_sell_price":   round(sell_min, 2),
             "period_avg_price": round(avg_price_p, 2),
             "avg_price_ref":    round(avg_ref, 2),
+            "med7":             round(med7, 2),
+            "med30":            round(med30, 2),
+            "stab":             round(stab, 3),
+            "npc_top":          npc_top,
             "now_profit":       round(now_profit_u, 2),
             "period_profit":    round(period_profit_u, 2),
             "item_profit_total": round(item_profit, 0),
@@ -4884,7 +4976,7 @@ def station_trader_scan(
                 st[r] = st.get(r, 0) + 1
 
     # ── Etapa 4: ordena e retorna ─────────────────────────────────────────────
-    results.sort(key=lambda x: x["period_roi"], reverse=True)
+    results.sort(key=lambda x: x["lucro_dia"], reverse=True)
     st["resultado"] = len(results)
     if progress_cb:
         progress_cb(f"{len(results):,} oportunidades encontradas.")
@@ -4895,56 +4987,96 @@ def station_trader_scan(
 # Evita 1 GET /universe/types/{id}/ por item: um unico download (~3 MB gzip)
 # cobre todos os tipos. Itens ausentes da tabela (recem-lancados) ainda caem
 # no caminho ESI de fetch_type_ids_bulk.
-SDE_TYPES_URL     = "https://www.fuzzwork.co.uk/dump/latest/csv/invTypes.csv"
+SDE_BASE          = "https://www.fuzzwork.co.uk/dump/latest/csv/"
+SDE_TYPES_URL     = SDE_BASE + "invTypes.csv"
+SDE_GROUPS_URL    = SDE_BASE + "invGroups.csv"
+SDE_CATS_URL      = SDE_BASE + "invCategories.csv"
 SDE_TYPES_PATH    = os.path.join(DATA_DIR, "invTypes.csv")
+SDE_GROUPS_PATH   = os.path.join(DATA_DIR, "invGroups.csv")
+SDE_CATS_PATH     = os.path.join(DATA_DIR, "invCategories.csv")
 SDE_TYPES_MAX_AGE = 30 * 86400   # re-baixa se o arquivo tiver mais de 30 dias
 _sde_types: dict | None = None
 _sde_types_lock = threading.Lock()
 
 
-def _download_sde_types() -> bool:
-    """Baixa invTypes.csv para SDE_TYPES_PATH (escrita atomica). True se ok."""
-    tmp = SDE_TYPES_PATH + ".part"
+def _baixar_csv(url: str, destino: str) -> bool:
+    """Baixa um CSV do dump para `destino` (escrita atomica). True se ok."""
+    tmp = destino + ".part"
     try:
-        with requests.get(SDE_TYPES_URL, stream=True, timeout=(10, 300)) as r:
+        with requests.get(url, stream=True, timeout=(10, 300)) as r:
             r.raise_for_status()
             with open(tmp, "wb") as f:
                 for block in r.iter_content(chunk_size=1 << 16):
                     f.write(block)
-        os.replace(tmp, SDE_TYPES_PATH)
+        os.replace(tmp, destino)
         return True
     except (requests.RequestException, OSError) as e:
-        log.warning("Falha ao baixar tabela de tipos do SDE: %s", e)
+        log.warning("Falha ao baixar %s: %s", url.rsplit("/", 1)[-1], e)
         if os.path.exists(tmp):
             os.remove(tmp)
         return False
 
 
+def _download_sde_types() -> bool:
+    """Compatibilidade: garante apenas o invTypes.csv."""
+    return _baixar_csv(SDE_TYPES_URL, SDE_TYPES_PATH)
+
+
+def _sde_arquivo(url: str, caminho: str) -> None:
+    """Garante o arquivo do dump em disco (re-baixa se tiver mais de 30 dias)."""
+    stale = (not os.path.exists(caminho) or
+             time.time() - os.path.getmtime(caminho) > SDE_TYPES_MAX_AGE)
+    if stale:
+        _baixar_csv(url, caminho)
+
+
+def _ler_csv_sde(caminho: str) -> list:
+    """Lê um CSV do dump; lista vazia se o arquivo não existe/ilegível."""
+    try:
+        with open(caminho, newline="", encoding="utf-8-sig") as f:
+            return list(csv.DictReader(f))
+    except OSError as e:
+        log.warning("Tabela SDE indisponivel (%s): %s", caminho, e)
+        return []
+
+
 def load_sde_types() -> dict:
-    """Retorna {type_id: {"name", "volume"}} do SDE; {} se indisponivel.
+    """{type_id: {"name", "volume", "group_name", "category_name"}} do SDE.
 
     volume = packagedVolume quando existir (igual a preferencia da ESI).
-    Resultado fica em memoria; o arquivo e baixado no primeiro uso.
+    group/category vem de invGroups.csv/invCategories.csv (mesmo dump, 100 KB):
+    e o que deixa as colunas Grupo/Categoria preenchidas quando o cache de itens
+    esta incompleto. Resultado fica em memoria; baixa no primeiro uso.
     """
     global _sde_types
     with _sde_types_lock:
         if _sde_types is not None:
             return _sde_types
-        stale = (not os.path.exists(SDE_TYPES_PATH) or
-                 time.time() - os.path.getmtime(SDE_TYPES_PATH) > SDE_TYPES_MAX_AGE)
-        if stale:
-            _download_sde_types()   # se falhar, usa o arquivo antigo (se houver)
+        for url, caminho in ((SDE_TYPES_URL,  SDE_TYPES_PATH),
+                             (SDE_GROUPS_URL, SDE_GROUPS_PATH),
+                             (SDE_CATS_URL,   SDE_CATS_PATH)):
+            _sde_arquivo(url, caminho)
+
+        cats = {row.get("categoryID"): row.get("categoryName", "")
+                for row in _ler_csv_sde(SDE_CATS_PATH)}
+        grupos = {}
+        for row in _ler_csv_sde(SDE_GROUPS_PATH):
+            grupos[row.get("groupID")] = (row.get("groupName", ""),
+                                          cats.get(row.get("categoryID"), ""))
+
         types = {}
-        try:
-            with open(SDE_TYPES_PATH, newline="", encoding="utf-8-sig") as f:
-                for row in csv.DictReader(f):
-                    try:
-                        vol = float(row.get("packagedVolume") or row.get("volume") or 0.0)
-                        types[int(row["typeID"])] = {"name": row["typeName"], "volume": vol}
-                    except (KeyError, ValueError):
-                        continue
-        except OSError as e:
-            log.warning("Tabela de tipos do SDE indisponivel: %s", e)
+        for row in _ler_csv_sde(SDE_TYPES_PATH):
+            try:
+                vol = float(row.get("packagedVolume") or row.get("volume") or 0.0)
+                gname, cname = grupos.get(row.get("groupID"), ("", ""))
+                types[int(row["typeID"])] = {
+                    "name":          row["typeName"],
+                    "volume":        vol,
+                    "group_name":    gname,
+                    "category_name": cname,
+                }
+            except (KeyError, ValueError):
+                continue
         _sde_types = types
         return types
 
@@ -10554,6 +10686,7 @@ class EVETradeApp(tk.Tk):
         "bid_depth":        "Prof. buy",
         "ask_depth":        "Prof. sell",
         "dos":              "D.O.S.",
+        "stab":             "Estab.",
         "ciclo_pct":        "Ciclo %",
         "now_buy_price":    "Buy Atual",
         "now_sell_price":   "Sell Atual",
@@ -10561,6 +10694,7 @@ class EVETradeApp(tk.Tk):
         "now_profit":       "Lucro Atual",
         "period_profit":    "Lucro Periodo",
         "capital_required": "Capital Req.",
+        "lucro_dia":        "Lucro/dia",
         "now_roi":          "ROI Atual %",
         "period_roi":       "ROI Periodo %",
         "now_margin":       "Margem % (now)",
@@ -10659,6 +10793,24 @@ class EVETradeApp(tk.Tk):
                  font=("Courier", 9)).grid(row=1, column=6, columnspan=4,
                                            padx=6, pady=(0, 4), sticky="w")
 
+        # ── Estabilidade, captura de giro e ordem NPC ──────────────────────────
+        r6 = tk.Frame(tab_pf, bg=COLORS["panel"]); r6.pack(fill="x", **pad)
+        r7 = tk.Frame(tab_pf, bg=COLORS["panel"]); r7.pack(fill="x", **pad)
+
+        lbl(r6, "Estab. min (med7/med30)", 0)
+        lbl(r6, "Estab. max",              2)
+        lbl(r6, "Captura do giro %/dia",   4)
+        self._st_stab_min = sv_entry(r6, "0.85", 0, 7)
+        self._st_stab_max = sv_entry(r6, "1.20", 2, 7)
+        self._st_capture  = sv_entry(r6, "10",   4, 7)
+        self._st_use_stab = chkbox(r7, "Ativar estabilidade",       0, True)
+        self._st_excl_npc = chkbox(r7, "Excluir ordem NPC (365d)",  2, True)
+        tk.Label(r7, text="Lucro/dia = min(Compra, captura x giro) x lucro/un "
+                          "— teto de ordenacao, nao promessa.",
+                 bg=COLORS["panel"], fg=COLORS["subtext"],
+                 font=("Courier", 9)).grid(row=1, column=4, columnspan=4,
+                                           padx=6, pady=(0, 4), sticky="w")
+
         # ── Risk Profile ───────────────────────────────────────────────────────
         r4 = tk.Frame(tab_rp, bg=COLORS["panel"]); r4.pack(fill="x", **pad)
         r5 = tk.Frame(tab_rp, bg=COLORS["panel"]); r5.pack(fill="x", **pad)
@@ -10742,6 +10894,7 @@ class EVETradeApp(tk.Tk):
             ("bid_depth",        "Prof. buy",           80),
             ("ask_depth",        "Prof. sell",          80),
             ("dos",              "D.O.S.",              60),
+            ("stab",             "Estab.",              62),
             ("ciclo_pct",        "Ciclo %",             62),
             ("now_buy_price",    "Buy (ISK)",          115),
             ("now_sell_price",   "Sell (ISK)",         115),
@@ -10749,6 +10902,7 @@ class EVETradeApp(tk.Tk):
             ("now_profit",       "Lucro Atual",        110),
             ("period_profit",    "Lucro Period.",      110),
             ("capital_required", "Capital Req.",       115),
+            ("lucro_dia",        "Lucro/dia",          115),
             ("now_roi",          "ROI Now %",           80),
             ("period_roi",       "ROI Period %",        88),
             ("now_margin",       "Margem %",            78),
@@ -10840,6 +10994,10 @@ class EVETradeApp(tk.Tk):
             tax        = tax,
             min_cycle  = self._fread(self._st_min_cycle, 0.0),
             bait_dev   = 0.60 if self._st_bait.get() else 0.0,
+            stab_min   = self._fread(self._st_stab_min, 0.0) if self._st_use_stab.get() else 0.0,
+            stab_max   = self._fread(self._st_stab_max, 0.0) if self._st_use_stab.get() else 0.0,
+            excl_npc   = self._st_excl_npc.get(),
+            capture    = max(0.0, self._fread(self._st_capture, 10.0)) / 100.0,
             min_profit = self._fread(self._st_min_profit, 0.0) if self._st_use_profit.get() else 0.0,
             min_margin = self._fread(self._st_min_margin, 0.0) if self._st_use_margin.get() else 0.0,
             min_daily  = self._fread(self._st_min_daily,  0.0) if self._st_use_daily.get()  else 0.0,
@@ -10891,6 +11049,10 @@ class EVETradeApp(tk.Tk):
                 tax_rate          = params["tax"],
                 min_cycle_roi     = params["min_cycle"],
                 max_price_dev     = params["bait_dev"],
+                stab_min          = params["stab_min"],
+                stab_max          = params["stab_max"],
+                exclude_npc       = params["excl_npc"],
+                capture           = params["capture"],
                 days_of_trade     = params["days"],
                 max_capital       = params["max_cap"],
                 min_item_profit   = params["min_profit"],
@@ -10949,6 +11111,7 @@ class EVETradeApp(tk.Tk):
                 f"{r['bid_depth']:,}",
                 f"{r['ask_depth']:,}",
                 f"{r['dos']:.1f}d",
+                f"{r['stab']:.2f}",
                 f"{r['ciclo_pct']:.2f}",
                 _fi(r["now_buy_price"]),
                 _fi(r["now_sell_price"]),
@@ -10956,6 +11119,7 @@ class EVETradeApp(tk.Tk):
                 _fi(r["now_profit"]),
                 _fi(r["period_profit"]),
                 _fi(r["capital_required"]),
+                _fi(r["lucro_dia"]),
                 f"{r['now_roi']:.1f}%",
                 f"{r['period_roi']:.1f}%",
                 f"{r['now_margin']:.1f}%",
@@ -10976,21 +11140,29 @@ class EVETradeApp(tk.Tk):
             extra.append(f"{st['fora_estacao']:,} fora da praça")
         if st.get("isca"):
             extra.append(f"{st['isca']:,} iscas")
+        if st.get("estabilidade"):
+            extra.append(f"{st['estabilidade']:,} fora da estabilidade")
+        if st.get("npc"):
+            extra.append(f"{st['npc']:,} de ordem NPC")
         if st.get("sem_hist"):
             extra.append(f"{st['sem_hist']:,} sem histórico")
         rodape = ("  |  descartado: " + ", ".join(extra)) if extra else ""
+        if st.get("janela") == "registros":
+            rodape += (f"  |  ATENÇÃO: histórico só até {st.get('hist_ultima_data') or '?'}"
+                       " — janela medida em registros")
         self._st_count.config(
             text=(f"{len(self._st_results)} oportunidades  |  "
                   f"{n_hot} excelentes (ROI≥25%)  |  {n_risk} com alerta"
                   f"{rodape}"))
 
     def _sort_st(self, col):
-        num = {"purchase_units","daily_tradable","bvs_ratio","supply_units",
-               "bid_depth","ask_depth","dos","ciclo_pct","now_buy_price",
-               "now_sell_price","period_avg_price","now_profit","period_profit",
-               "capital_required","now_roi","period_roi","now_margin",
-               "n_buy_orders","n_sell_orders"}
-        rev = not self._st_sort_state.get(col, col in num)
+        num = {"purchase_units","unid_dia","lucro_dia","daily_tradable","bvs_ratio",
+               "supply_units","bid_depth","ask_depth","dos","stab","ciclo_pct",
+               "med7","med30","now_buy_price","now_sell_price","period_avg_price",
+               "now_profit","period_profit","capital_required","now_roi",
+               "period_roi","now_margin","n_buy_orders","n_sell_orders"}
+        atual = self._st_sort_state.get(col)          # None = primeira vez
+        rev = (col in num) if atual is None else (not atual)   # numérico começa desc
         self._st_sort_state = {col: rev}
         self._st_results.sort(
             key=lambda r: (r.get(col) or 0) if col in num else r.get(col,""),

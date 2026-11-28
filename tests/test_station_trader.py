@@ -32,6 +32,16 @@ def hist(avg: float, volume: float, days: int = 30,
             for d in range(days, 0, -1)]
 
 
+def serie(*blocos) -> list:
+    """Histórico a partir de (dias_atras, média, volume) — mais novo no fim."""
+    out = []
+    for idade, avg, vol in sorted(blocos, key=lambda x: -x[0]):
+        d = date.today() - timedelta(days=idade)
+        out.append({"date": d.isoformat(), "average": avg,
+                    "highest": avg * 1.05, "lowest": avg * 0.95, "volume": vol})
+    return out
+
+
 @pytest.fixture
 def historico(monkeypatch):
     """Substitui a query de histórico: dict type_id -> lista de dias."""
@@ -248,3 +258,129 @@ def test_stats_resume_a_triagem(historico):
     assert stats["fora_estacao"] == 1
     assert stats["isca"] == 1
     assert stats["resultado"] == 1
+
+
+# ── 7. janela de preço em dias corridos ─────────────────────────────────────
+
+def test_giro_por_dia_corrido(historico):
+    """7 dias com negócio numa janela de 14 => giro = 7.000/14, não /7."""
+    historico[34] = hist(avg=1000, volume=1000, days=7)
+    ordens = [order(34, 1000.0, 100, buy=True), order(34, 1200.0, 500, buy=False)]
+
+    r = _scan(ordens)
+    assert r[0]["daily_tradable"] == pytest.approx(500.0)   # antes: 1.000
+
+
+def test_historico_velho_sai_da_janela(historico):
+    """Item cujo último negócio foi há 40 dias não tem preço no período."""
+    historico[34] = serie((45, 1000, 1000), (40, 1000, 1000))
+    historico[35] = hist(avg=1100, volume=1000)
+    ordens = [order(34, 1000.0, 100, buy=True), order(34, 1200.0, 500, buy=False),
+              order(35, 1000.0, 100, buy=True), order(35, 1200.0, 500, buy=False)]
+
+    stats = {}
+    r = _scan(ordens, stats=stats)
+    assert [x["type_id"] for x in r] == [35]
+    assert stats["sem_hist"] == 1
+
+
+def test_banco_atrasado_cai_para_registros(historico):
+    """Se TODO o histórico está fora da janela, usa registros e avisa em stats."""
+    historico[34] = serie((60, 1000, 1000), (55, 1000, 1000), (50, 1000, 1000))
+    ordens = [order(34, 900.0, 100, buy=True), order(34, 1200.0, 500, buy=False)]
+
+    stats = {}
+    r = _scan(ordens, stats=stats)
+    assert len(r) == 1
+    assert stats["janela"] == "registros"
+
+
+# ── 8. estabilidade med7/med30 ──────────────────────────────────────────────
+
+def test_estabilidade_descarta_queda_em_curso(historico):
+    """Últimos 7 dias pela metade da média de 30: med7/med30 = 0,5."""
+    historico[34] = serie(*[(d, 500, 1000) for d in range(1, 8)],
+                          *[(d, 1000, 1000) for d in range(8, 31)])
+    ordens = [order(34, 600.0, 100, buy=True), order(34, 800.0, 500, buy=False)]
+
+    stats = {}
+    assert _scan(ordens, stats=stats, stab_min=0.85, stab_max=1.20) == []
+    assert stats.get("estabilidade") == 1
+    # sem o filtro o item passa (o bid está acima da guarda de isca)
+    assert len(_scan(ordens)) == 1
+
+
+def test_estabilidade_aceita_serie_estavel(historico):
+    historico[34] = hist(avg=1100, volume=1000)
+    ordens = [order(34, 1000.0, 100, buy=True), order(34, 1200.0, 500, buy=False)]
+
+    r = _scan(ordens, stab_min=0.85, stab_max=1.20)
+    assert len(r) == 1
+    assert r[0]["stab"] == pytest.approx(1.0)
+
+
+def test_estabilidade_descarta_pico_recente(historico):
+    """med7 três vezes a med30 é pico, não oportunidade."""
+    historico[34] = serie(*[(d, 3000, 1000) for d in range(1, 8)],
+                          *[(d, 1000, 1000) for d in range(8, 31)])
+    ordens = [order(34, 2500.0, 100, buy=True), order(34, 2900.0, 500, buy=False)]
+    stats = {}
+    assert _scan(ordens, stats=stats, stab_min=0.85, stab_max=1.20) == []
+    assert stats.get("estabilidade") == 1
+
+
+# ── 9. ordem de NPC (duration == 365) ───────────────────────────────────────
+
+def test_ordem_npc_filtrada(historico):
+    historico[34] = hist(avg=1100, volume=1000)
+    venda = order(34, 1200.0, 500, buy=False)
+    venda["duration"] = "365"
+    ordens = [order(34, 1000.0, 100, buy=True), venda]
+
+    stats = {}
+    assert _scan(ordens, stats=stats, exclude_npc=True) == []
+    assert stats.get("npc") == 1
+
+
+def test_ordem_npc_marcada_quando_nao_filtrada(historico):
+    historico[34] = hist(avg=1100, volume=1000)
+    venda = order(34, 1200.0, 500, buy=False)
+    venda["duration"] = "365"
+    ordens = [order(34, 1000.0, 100, buy=True), venda]
+
+    r = _scan(ordens)
+    assert r[0]["npc_top"] is True
+    assert r[0]["risk_flag"].startswith("⚠ ordem NPC")
+
+
+def test_ordem_de_jogador_nao_e_npc(historico):
+    historico[34] = hist(avg=1100, volume=1000)
+    venda = order(34, 1200.0, 500, buy=False)
+    venda["duration"] = "90"
+    ordens = [order(34, 1000.0, 100, buy=True), venda]
+
+    r = _scan(ordens, exclude_npc=True)
+    assert r[0]["npc_top"] is False
+
+
+# ── 10. lucro por dia ───────────────────────────────────────────────────────
+
+def test_lucro_dia_usa_captura_do_giro(historico):
+    """Giro 10.000/dia, captura 10% => 1.000 un/dia × 44 = 44.000."""
+    historico[34] = hist(avg=1100, volume=10000)
+    ordens = [order(34, 1000.0, 5000, buy=True), order(34, 1200.0, 5000, buy=False)]
+
+    r = _scan(ordens, capture=0.10)
+    assert r[0]["unid_dia"] == 1000
+    assert r[0]["lucro_dia"] == pytest.approx(44000.0)
+
+
+def test_lucro_dia_limitado_pela_compra(historico):
+    """Captura alta não inventa unidades: o teto é purchase_units."""
+    historico[34] = hist(avg=1100, volume=10000)
+    ordens = [order(34, 1000.0, 40, buy=True), order(34, 1200.0, 60, buy=False)]
+
+    r = _scan(ordens, capture=1.0)
+    assert r[0]["purchase_units"] == 40
+    assert r[0]["unid_dia"] == 40
+    assert r[0]["lucro_dia"] == pytest.approx(40 * 44.0)

@@ -225,3 +225,45 @@ filtro de `duration == 365` (ordem NPC), med7/med30, período em dias corridos e
 vez de registros e `group_name`/`category_name` no fallback do SDE (o
 `invTypes.csv` traz esses nomes por `groupID`/`categoryID`, que o
 `load_sde_types` não carrega).
+
+---
+
+## 7. Rodada 2026-11-28 (2) — Station Trader P1
+
+Mesmo snapshot de livro (The Forge, 419.757 ordens, 17:32 -05), histórico com
+último dia 2026-11-27.
+
+**O que entrou (issue #4)**
+
+| Item | Como ficou |
+|---|---|
+| Lucro/dia | `min(purchase_units, captura × giro) × lucro/un`, captura na UI (default 10%), coluna `Lucro/dia` e ordenação padrão por ela |
+| Estabilidade | med7/med30 (0,85–1,20) como filtro, checkbox ligado por default |
+| Ordem NPC | `duration == 365` marcada no `risk_flag` e filtrável ("Excluir ordem NPC") |
+| Janela de preço | em **dias corridos**; se o banco estiver atrasado cai para "últimos N registros" e o rodapé avisa |
+| Ordenação | primeiro clique numa coluna numérica agora começa **descendente** |
+| Grupo/Categoria | `invGroups.csv` + `invCategories.csv` no `load_sde_types` (53.941 tipos com nome de grupo e categoria) |
+
+**Duas decisões que a medição forçou**
+
+1. **Estabilidade por registro, não por dia.** Com janela de 7 dias corridos, 15.713 de ~18 mil itens ficavam sem 3 dias com negócio e eram descartados por falta de amostra, não por instabilidade. Por registro a rejeição cai para 5.571.
+2. **D.O.S. em 60 dias.** O limiar 30 (herdado) passou a marcar 38 de 48 linhas depois que o giro ficou honesto — flag que pega 79% da lista não informa nada. Em 60 dias marca 22 de 48.
+
+**Giro por dia corrido muda a escala da lista.** Antes o giro era `soma / nº de dias com negócio`; agora é `soma / dias da janela`. Consequência medida: itens acima de 150 un/dia caem de **2.898 para 1.247**, e a lista vai de 342 (P0) para **59** linhas só por isso — não é regressão, é o giro antigo inflado por dias velhos de item parado. Com estabilidade e NPC ligados: **48 linhas**.
+
+**Antes → depois (P1 completo)**
+
+```
+Compressed Gelidus         lucro/dia 12,82M  un/dia    129  ROI 10,4%  estab 1,17
+Compressed Glare Crust     lucro/dia  5,51M  un/dia     72  ROI 30,6%  estab 0,96
+Compressed Fullerite-C28   lucro/dia  3,68M  un/dia  5.668  ROI  3,9%  estab 1,11
+```
+
+**Verificação na ESI ao vivo (18:5x):** 28439 → 208.400/325.300 (igual);
+62402 → 9.615/11.780 (1 tick); **28437 → ask caiu de 550.000 para 399.000 em
+menos de 1 h**, e nesse preço o item fica em prejuízo (−35.737/un). É o retrato
+do risco de snapshot: a linha #1 já não existe. Rodar de novo antes de postar.
+
+**Testes:** 11 casos novos em `tests/test_station_trader.py` (28 no arquivo,
+89 na suíte), `ruff` limpo, GUI conferida sob Xvfb com 48 linhas, nomes, grupo
+("Ice") e categoria ("Asteroid") preenchidos.
