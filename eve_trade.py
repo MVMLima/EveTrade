@@ -323,6 +323,18 @@ REGIONS = {
     "Catch":                  10000014,
 }
 
+# Praça principal de cada região — o station trading precisa de UMA estação,
+# não da região inteira: ordem de outra estação (ou de citadel) devolve spread
+# que não existe onde o personagem atraca.
+HUB_STATIONS = {
+    "The Forge (Jita)":      (60003760, "Jita IV-4 — Caldari Navy"),
+    "Domain (Amarr)":        (60008494, "Amarr VIII — Emperor Family"),
+    "Sinq Laison (Dodixie)": (60011866, "Dodixie IX-20 — Federation Navy"),
+    "Heimatar (Rens)":       (60004588, "Rens VI-8 — Brutor Tribe"),
+    "Metropolis (Hek)":      (60005686, "Hek VIII-12 — Boundless Creation"),
+}
+ST_REGIAO_LABEL = "Região inteira (mistura praças)"
+
 COLORS = {
     "bg":       "#0a0e1a",
     "panel":    "#0f1624",
@@ -4552,34 +4564,52 @@ def search_item_catalog(item_cache: dict, query: str = "",
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  STATION TRADER — scanner inspirado no EVE Trade Guru (módulo Station Trader)
+#  STATION TRADER — scanner de station trading sobre o livro de UMA praça
 # ══════════════════════════════════════════════════════════════════════════════
 #
-#  Colunas calculadas (equivalentes ao EVE Guru):
-#   purchase_units    — unidades que cabem no capital × days_of_trade
-#   daily_tradable    — média do volume diário negociado
-#   buy_units_day     — volume do lado buy por dia
-#   sell_units_day    — volume do lado sell por dia
-#   bvs_ratio         — buy_vol / sell_vol (equilíbrio de mercado)
-#   supply_units      — total à venda no mercado
-#   dos               — days of supply = supply / sell_units_day
-#   region_traded     — volume total negociado na região no período
-#   share_region      — % do volume da região nesta estação
-#   now_buy_price     — melhor buy order atual
-#   now_sell_price    — melhor sell order atual
-#   period_avg_price  — preço médio do período configurado
-#   now_profit        — lucro líquido por unidade com preços atuais
-#   period_profit     — lucro líquido por unidade com preço médio do período
-#   capital_required  — capital necessário para comprar purchase_units
-#   now_roi           — ROI com preços atuais (%)
-#   period_roi        — ROI com preço médio do período (%)
-#   now_order_margin  — margem bruta atual (%)
-#   period_order_margin — margem bruta do período (%)
-#   active_buy_orders — quantidade de ordens de compra abertas
-#   active_sell_orders — quantidade de ordens de venda abertas
-#   n_sellers         — número de vendedores distintos
-#   price_vs_low      — preço atual vs mínimo do período (%)
-#   price_vs_high     — preço atual vs máximo do período (%)
+#  Regras do scanner (v15.1):
+#   1. Preço de compra = melhor ordem de COMPRA existente na praça; preço de
+#      venda = menor anúncio da MESMA praça. Filtro descarta o item — nenhum
+#      filtro altera o preço usado na conta (era o defeito do P.Low/H em -10/-5,
+#      que trocava o custo real por p_low*0,9 e inflava o ROI em ordens de
+#      grandeza quando o p_low era um trade de 0,01 ISK).
+#   2. Só estação NPC: ordem com location_id >= 10**12 é estrutura privada e cai
+#      fora (não dá para atracar sem ACL). Contado em `stats["estruturas"]`.
+#   3. Guarda de isca nos dois lados: bid abaixo de `max_price_dev` × média de
+#      30 dias, ou ask acima de 1/max_price_dev dela, é ordem de 0,01 ISK ou
+#      preço de NPC — descartado antes de entrar na conta.
+#   4. Piso de ciclo explícito: o ROI já é líquido de 2×broker + sales tax e
+#      `min_cycle_roi` é o mínimo que o item precisa render ACIMA do ciclo.
+#      A sales tax pode ser a medida no journal (`tax_rate`), não a estimada
+#      pelo nível de skill — o ESI reporta nível treinado mesmo em Alpha.
+#   5. Unidades limitadas pela profundidade do livro (±3% nas duas pontas) e
+#      pelo giro diário: `supply_units` é a oferta total, não o que se captura.
+#
+#  Campos calculados:
+#   purchase_units     — unidades que cabem no capital, no giro e na profundidade
+#   daily_tradable     — média do volume diário negociado
+#   bvs_ratio          — volume de compra / volume de venda (livro, não contagem)
+#   supply_units       — total à venda na praça
+#   bid_depth/ask_depth— unidades a ±3% do melhor preço de cada ponta
+#   dos                — days of supply = supply_units / daily_tradable
+#   ciclo_pct          — custo do ciclo (2×broker + sales tax) em %
+#   now_buy_price      — melhor compra atual
+#   now_sell_price     — menor venda atual
+#   period_avg_price   — preço médio dos últimos `avg_price_period` registros
+#   avg_price_ref      — média de 30 registros (base da guarda de isca)
+#   now_profit         — lucro líquido por unidade com preços atuais
+#   period_profit      — lucro líquido por unidade com o preço médio do período
+#   item_profit_total  — lucro com purchase_units
+#   capital_required   — capital para comprar purchase_units
+#   now_roi            — ROI líquido com preços atuais (%)
+#   period_roi         — ROI líquido com o preço médio do período (%)
+#   now_margin         — margem bruta atual (%)
+#   period_margin      — margem bruta do período (%)
+#   n_buy_orders/n_sell_orders — ordens abertas em cada ponta
+#   n_sell_locations   — praças distintas com anúncio de venda no livro
+#   p_low/p_high       — mínimo/máximo histórico do período
+#   price_vs_low/high  — preço atual contra piso/teto do período (%)
+#   risk_flag          — alerta de risco (texto) ou vazio
 
 def station_trader_scan(
     orders: list,
@@ -4587,80 +4617,101 @@ def station_trader_scan(
     item_cache: dict,
     broker_rel: int = 0,
     accounting: int = 0,
+    # Praça e taxas (P0)
+    station_id: int | None = None,
+    tax_rate: float | None = None,
+    min_cycle_roi: float = 0.0,
+    max_price_dev: float = 0.60,
     # Purchase Volume
     days_of_trade: float = 3.0,
     max_capital: float = 0.0,
-    skip_expired: bool = True,
     # Profit Filters
     min_item_profit: float = 0.0,
     min_order_margin: float = 0.0,
     min_daily_tradable: float = 0.0,
-    use_ranged_buy: bool = True,
-    # Risk Profile
+    # Risk Profile — agora FILTROS (descarta), nunca override de preço
     avg_price_period: int = 14,
     min_period_roi: float = 0.0,
     min_bvs: float = 0.0,
     max_bvs: float = 9999.0,
     limit_buy_plow: float = 0.0,
     limit_sell_phigh: float = 0.0,
-    # Blacklist
+    # Diversos
     blacklist: set = None,
+    stats: dict | None = None,
     progress_cb=None,
 ) -> list:
     """
     Scanner de station trading — equivalente ao EVE Trade Guru Station Trader.
 
-    OTIMIZAÇÃO CENTRAL (v14.1):
-      Antes: 18747 queries SQL individuais (2 por item × N itens)
-      Agora:  1 query SQL bulk (_db_bulk_load_region) + processamento em RAM
+    OTIMIZAÇÃO (v14.1): 1 query SQL bulk (_db_bulk_load_region) + RAM, sem I/O
+    por item; o cálculo roda em 20 threads.
 
-    Fluxo:
-      1. Indexa ordens por type_id  (O(N_orders))
-      2. Carrega TODO o histórico da região em 1 query SQL  (O(1) I/O)
-      3. Processa cada item em paralelo (10 threads) — sem I/O nas threads
-      4. Filtra e ordena os resultados por period_roi
+    `stats` (dict opcional) recebe os contadores da triagem: ordens, estruturas,
+    fora_estacao, sem_hist, isca, bvs, volume, margem, roi_ciclo, roi_periodo,
+    p_limites, unidades, lucro, resultado. Serve para a UI dizer o que foi
+    descartado em vez de devolver lista curta sem explicação.
     """
-    rb, rt  = _calc_fee_rates(broker_rel, accounting)
-    bl      = blacklist or set()
-    lock    = threading.Lock()
+    rb, rt = _calc_fee_rates(broker_rel, accounting)
+    if tax_rate is not None:
+        rt = max(0.0, min(1.0, float(tax_rate) / 100.0))
+    ciclo = (2 * rb + rt) * 100.0
+    bl    = blacklist or set()
+    st    = stats if stats is not None else {}
 
-    # ── Etapa 1: Indexa ordens por type_id ───────────────────────────────────
+    st.update({"ordens": len(orders), "estruturas": 0, "fora_estacao": 0,
+               "resultado": 0, "ciclo_pct": round(ciclo, 3)})
+
+    # ── Etapa 0: filtra a praça — estação NPC pedida, nunca estrutura ────────
+    if progress_cb:
+        progress_cb("Filtrando a praça...")
+
+    alvo = int(station_id) if station_id else None
+    uso  = []
+    for o in orders:
+        loc = int(o.get("location_id") or 0)
+        if loc >= 10 ** 12:                 # citadel/estrutura: não dá para atracar
+            st["estruturas"] += 1
+            continue
+        if alvo is not None and loc != alvo:
+            st["fora_estacao"] += 1
+            continue
+        if int(o.get("type_id") or 0) in bl:
+            continue
+        uso.append(o)
+
+    # ── Etapa 1: indexa ordens por type_id ───────────────────────────────────
     if progress_cb:
         progress_cb("Indexando ordens...")
 
     by_type: dict = {}
-    for o in orders:
+    for o in uso:
         tid = int(o["type_id"])
-        if tid in bl:
-            continue
         is_buy = o["is_buy_order"]
         if isinstance(is_buy, str):
             is_buy = is_buy.strip().lower() == "true"
         by_type.setdefault(tid, {"sell": [], "buy": []})
-        if is_buy:
-            by_type[tid]["buy"].append(o)
-        else:
-            by_type[tid]["sell"].append(o)
+        by_type[tid]["buy" if is_buy else "sell"].append(o)
 
     for entry in by_type.values():
         entry["sell"].sort(key=lambda o: float(o["price"]))
         entry["buy"].sort(key=lambda o: float(o["price"]), reverse=True)
 
-    # ── Etapa 2: Carrega HISTÓRICO COMPLETO em 1 query SQL ────────────────────
-    # Esta é a otimização central: elimina 18747 queries individuais
+    # ── Etapa 2: histórico completo em 1 query SQL ────────────────────────────
     if progress_cb:
         progress_cb("Carregando histórico do banco (1 query)...")
 
     bulk_hist = _db_bulk_load_region(region_id)
-    n_hist    = len(bulk_hist)
 
     if progress_cb:
-        progress_cb(f"Histórico: {n_hist:,} itens em memória. Analisando...")
+        progress_cb(f"Histórico: {len(bulk_hist):,} itens em memória. Analisando...")
 
-    # ── Etapa 3: Processa cada item em paralelo ───────────────────────────────
+    # ── Etapa 3: processa cada item (RAM, sem I/O nas threads) ────────────────
     total   = len(by_type)
     done    = [0]
     results = []
+    lock    = threading.Lock()
+    depth_m = 3.0                    # profundidade considerada em cada ponta (%)
 
     def _process(tid):
         entry = by_type[tid]
@@ -4671,105 +4722,111 @@ def station_trader_scan(
 
         sell_min = float(sells[0]["price"])
         buy_max  = float(buys[0]["price"])
-        if sell_min <= buy_max or sell_min <= 0:
+        if sell_min <= 0 or buy_max <= 0 or sell_min <= buy_max:
             return None
 
-        # Histórico da RAM (sem I/O) — O(1) lookup
         hist = bulk_hist.get(tid)
         if not hist:
-            return None
+            return "sem_hist"
 
-        # Últimos N dias do histórico (já ordenado por date pelo ORDER BY da query)
+        # Últimos N registros (o histórico da ESI só tem dia com negócio)
         hist_p = hist[-avg_price_period:] if len(hist) >= avg_price_period else hist
-        if not hist_p:
-            return None
+        dias = [d for d in hist_p if float(d.get("average") or 0) > 0]
+        if not dias:
+            return "sem_hist"
 
-        prices_p = [d["average"] for d in hist_p]
-        vols_p   = [d["volume"]  for d in hist_p]
-        highs_p  = [d["highest"] for d in hist_p]
-        lows_p   = [d["lowest"]  for d in hist_p]
+        n_p         = len(dias)
+        prices_p    = [float(d["average"]) for d in dias]
+        avg_price_p = sum(prices_p) / n_p
+        vols_p      = [float(d.get("volume") or 0) for d in dias]
+        daily_vol   = sum(vols_p) / n_p
 
-        n_p          = len(hist_p)
-        avg_price_p  = sum(prices_p) / n_p
-        p_high       = max(highs_p)
-        p_low        = min(lows_p)
-        daily_vol    = sum(vols_p)   / n_p
-        region_traded= sum(vols_p)
+        # Guarda de isca: preço contra a própria média de 30 registros
+        ref = [float(d["average"]) for d in hist[-30:] if float(d.get("average") or 0) > 0]
+        avg_ref = sum(ref) / len(ref) if ref else avg_price_p
+        if max_price_dev and max_price_dev > 0 and avg_ref > 0:
+            if buy_max < avg_ref * max_price_dev:
+                return "isca"
+            if sell_min > avg_ref / max_price_dev:
+                return "isca"
 
         if daily_vol < min_daily_tradable:
-            return None
+            return "volume"
 
-        # Métricas de ordens
-        supply_units  = sum(int(o.get("volume_remain", 0)) for o in sells)
+        # Piso/teto do período — usados só como FILTRO (limit_*), nunca como preço
+        lows  = [float(d["lowest"])  for d in hist_p if float(d.get("lowest")  or 0) > 0]
+        highs = [float(d["highest"]) for d in hist_p if float(d.get("highest") or 0) > 0]
+        p_low  = min(lows)  if lows  else 0.0
+        p_high = max(highs) if highs else 0.0
+
+        if limit_buy_plow and p_low > 0 and buy_max > p_low * (1 + limit_buy_plow / 100.0):
+            return "p_limites"
+        if limit_sell_phigh and p_high > 0 and sell_min < p_high * (1 + limit_sell_phigh / 100.0):
+            return "p_limites"
+
+        # Livro: volumes e profundidade por ponta
         n_buy_orders  = len(buys)
         n_sell_orders = len(sells)
-        n_sellers     = len(set(str(o.get("location_id","")) for o in sells))
-
-        bvs = n_buy_orders / n_sell_orders if n_sell_orders > 0 else 1.0
+        bid_vol = sum(int(o.get("volume_remain") or 0) for o in buys)
+        ask_vol = sum(int(o.get("volume_remain") or 0) for o in sells)
+        supply_units = ask_vol
+        bvs = (bid_vol / ask_vol) if ask_vol > 0 else 0.0
+        bvs = round(bvs, 4)
         if not (min_bvs <= bvs <= max_bvs):
-            return None
+            return "bvs"
 
-        sell_units_day = daily_vol
-        dos            = supply_units / sell_units_day if sell_units_day > 0 else 999
+        bid_depth = sum(int(o.get("volume_remain") or 0) for o in buys
+                        if float(o["price"]) >= buy_max * (1 - depth_m / 100.0))
+        ask_depth = sum(int(o.get("volume_remain") or 0) for o in sells
+                        if float(o["price"]) <= sell_min * (1 + depth_m / 100.0))
 
-        # Limites de preço
-        buy_limit  = p_low  * (1 + limit_buy_plow   / 100) if limit_buy_plow  != 0 else buy_max
-        sell_limit = p_high * (1 + limit_sell_phigh  / 100) if limit_sell_phigh!= 0 else sell_min
-        effective_buy  = min(buy_max,  buy_limit)
-        effective_sell = max(sell_min, sell_limit)
+        dos = supply_units / daily_vol if daily_vol > 0 else 999.0
 
-        # Margem bruta (filtro de seleção)
-        now_margin = (sell_min - buy_max) / sell_min * 100
+        # Conta: compra no bid, vende no ask — sem override de preço
+        cost    = buy_max * (1 + rb)
+        revenue = sell_min * (1 - rb - rt)
+        now_profit_u = revenue - cost
+        now_roi      = now_profit_u / cost * 100.0 if cost > 0 else 0.0
+        now_margin   = (sell_min - buy_max) / sell_min * 100.0
+
         if now_margin < min_order_margin:
-            return None
+            return "margem"
+        if now_roi < min_cycle_roi:
+            return "roi_ciclo"
 
-        # Lucros
-        revenue_now     = sell_min      * (1 - rb - rt)
-        cost_now        = effective_buy * (1 + rb)
-        now_profit_u    = revenue_now - cost_now
-        now_roi         = now_profit_u / cost_now * 100 if cost_now > 0 else 0
-
-        revenue_per     = avg_price_p   * (1 - rb - rt)
-        cost_per        = effective_buy * (1 + rb)
-        period_profit_u = revenue_per - cost_per
-        period_roi      = period_profit_u / cost_per * 100 if cost_per > 0 else 0
-        period_margin   = (avg_price_p - buy_max) / avg_price_p * 100 if avg_price_p > 0 else 0
-
+        period_profit_u = avg_price_p * (1 - rb - rt) - cost
+        period_roi      = period_profit_u / cost * 100.0 if cost > 0 else 0.0
+        period_margin   = ((avg_price_p - buy_max) / avg_price_p * 100.0
+                           if avg_price_p > 0 else 0.0)
         if period_roi < min_period_roi:
-            return None
+            return "roi_periodo"
 
-        # Purchase units
-        cap_per_day    = (max_capital / days_of_trade) if max_capital > 0 else 1e18
-        purchase_units = int(min(
-            cap_per_day / (effective_buy * (1 + rb)) if effective_buy > 0 else 0,
-            supply_units,
-            daily_vol * days_of_trade,
-        ))
+        # Unidades: capital por dia, profundidade do livro e giro — o menor manda
+        unidades_preco = ((max_capital / days_of_trade) / cost) if max_capital > 0 else float("inf")
+        purchase_units = int(min(unidades_preco, bid_depth, ask_depth,
+                                 daily_vol * days_of_trade))
         if purchase_units <= 0:
-            return None
+            return "unidades"
 
-        capital_req = purchase_units * effective_buy * (1 + rb)
+        capital_req = purchase_units * cost
         item_profit = purchase_units * now_profit_u
         if item_profit < min_item_profit:
-            return None
+            return "lucro"
 
-        # Preço vs histórico
-        price_vs_low  = (sell_min - p_low)  / p_low  * 100 if p_low  > 0 else 0
-        price_vs_high = (sell_min - p_high) / p_high * 100 if p_high > 0 else 0
+        price_vs_low  = (sell_min - p_low) / p_low * 100.0 if p_low > 0 else 0.0
+        price_vs_high = (sell_min - p_high) / p_high * 100.0 if p_high > 0 else 0.0
 
-        # Alertas de risco (prioridade: preço > volume > desequilíbrio)
         risk_flag = ""
-        if sell_min > p_high * 1.20:
-            risk_flag = "⚠ Preco acima do teto historico"
-        elif buy_max < p_low * 0.80:
-            risk_flag = "⚠ Buy abaixo do piso historico"
+        if now_roi > 60:
+            risk_flag = "⚠ spread alto — confira o livro antes de postar"
         elif dos > 30:
             risk_flag = "⚠ D.O.S. alto — giro lento"
         elif bvs < 0.5:
-            risk_flag = "⚠ Muito mais sell do que buy"
-        elif (now_profit_u > 0 and period_profit_u > 0
-              and now_profit_u > period_profit_u * 3.0):
-            risk_flag = "⚠ Now Profit muito acima da media"
+            risk_flag = "⚠ mais oferta que demanda"
+        elif p_high > 0 and sell_min > p_high * 1.20:
+            risk_flag = "⚠ ask acima do teto histórico"
+        elif p_low > 0 and buy_max < p_low * 0.80:
+            risk_flag = "⚠ bid abaixo do piso histórico"
 
         info = item_cache.get(tid, {})
         return {
@@ -4779,19 +4836,19 @@ def station_trader_scan(
             "category_name":    info.get("category_name", ""),
             "purchase_units":   purchase_units,
             "daily_tradable":   round(daily_vol, 1),
-            "buy_units_day":    round(daily_vol, 1),
-            "sell_units_day":   round(daily_vol, 1),
-            "bvs_ratio":        round(bvs, 2),
+            "bvs_ratio":        bvs,
             "supply_units":     supply_units,
+            "bid_depth":        bid_depth,
+            "ask_depth":        ask_depth,
             "dos":              round(dos, 1),
-            "region_traded":    int(region_traded),
-            "share_region":     100.0,
+            "ciclo_pct":        round(ciclo, 2),
             "now_buy_price":    round(buy_max, 2),
             "now_sell_price":   round(sell_min, 2),
             "period_avg_price": round(avg_price_p, 2),
+            "avg_price_ref":    round(avg_ref, 2),
             "now_profit":       round(now_profit_u, 2),
             "period_profit":    round(period_profit_u, 2),
-            "item_profit_total":round(item_profit, 0),
+            "item_profit_total": round(item_profit, 0),
             "capital_required": round(capital_req, 0),
             "now_roi":          round(now_roi, 2),
             "period_roi":       round(period_roi, 2),
@@ -4799,13 +4856,14 @@ def station_trader_scan(
             "period_margin":    round(period_margin, 2),
             "n_buy_orders":     n_buy_orders,
             "n_sell_orders":    n_sell_orders,
-            "n_sellers":        n_sellers,
+            "n_sell_locations": len({o.get("location_id") for o in sells}),
             "p_low":            round(p_low, 2),
             "p_high":           round(p_high, 2),
             "price_vs_low":     round(price_vs_low, 1),
             "price_vs_high":    round(price_vs_high, 1),
             "risk_flag":        risk_flag,
             "avg_price_period": avg_price_period,
+            "station_id":       alvo,
         }
 
     # Processamento paralelo — threads fazem apenas cálculos em RAM (sem I/O)
@@ -4820,11 +4878,14 @@ def station_trader_scan(
                 progress_cb((n_done, total,
                              f"Station Trader: {n_done:,}/{total:,} itens..."))
             r = fut.result()
-            if r:
+            if isinstance(r, dict):
                 results.append(r)
+            elif isinstance(r, str):
+                st[r] = st.get(r, 0) + 1
 
-    # ── Etapa 4: Ordena e retorna ──────────────────────────────────────────────
+    # ── Etapa 4: ordena e retorna ─────────────────────────────────────────────
     results.sort(key=lambda x: x["period_roi"], reverse=True)
+    st["resultado"] = len(results)
     if progress_cb:
         progress_cb(f"{len(results):,} oportunidades encontradas.")
     return results
@@ -10488,10 +10549,12 @@ class EVETradeApp(tk.Tk):
         "name":             "Item",
         "purchase_units":   "Compra (un.)",
         "daily_tradable":   "Vol/Dia",
-        "sell_units_day":   "Venda/Dia",
-        "bvs_ratio":        "B/S Ratio",
+        "bvs_ratio":        "B/S (vol)",
         "supply_units":     "Oferta (un.)",
+        "bid_depth":        "Prof. buy",
+        "ask_depth":        "Prof. sell",
         "dos":              "D.O.S.",
+        "ciclo_pct":        "Ciclo %",
         "now_buy_price":    "Buy Atual",
         "now_sell_price":   "Sell Atual",
         "period_avg_price": "Preco Medio",
@@ -10557,13 +10620,20 @@ class EVETradeApp(tk.Tk):
         lbl(r0, "Regiao",             2)
         lbl(r0, "Fonte",              4)
         lbl(r0, "Max Capital (ISK)",  6)
+        lbl(r0, "Estacao (praca)",    8)
         self._st_days    = sv_entry(r0, "3",  0, 7)
         self._st_reg     = self._combo(r0, list(REGIONS.keys()), 1, 2, width=22)
         self._st_mode    = self._combo(r0, ["CSV (cache)", "API (live)"], 1, 4, width=14)
         self._csv_age_label(r0, self._st_mode, [self._st_reg], 2, 4)
         self._st_max_cap = sv_entry(r0, "0",  6, 16)
-        self._st_skip_exp = chkbox(r1, "Ignorar itens sem historico", 0, True)
-        self._st_ranged   = chkbox(r1, "Ranged Buy Orders",           2, True)
+        self._st_station = self._combo(r0, self._st_station_values(self._st_reg.get()),
+                                       1, 8, width=30)
+        self._st_reg.trace_add("write", self._st_regiao_mudou)
+
+        self._st_bait    = chkbox(r1, "Guarda de isca (60% da media 30d)", 0, True)
+        self._st_ciclo_lbl = tk.Label(r1, text="Ciclo: —", bg=COLORS["panel"],
+                                      fg=COLORS["subtext"], font=("Courier", 10))
+        self._st_ciclo_lbl.grid(row=1, column=4, padx=6, pady=(0, 4), sticky="w")
 
         # ── Profit Filters ─────────────────────────────────────────────────────
         r2 = tk.Frame(tab_pf, bg=COLORS["panel"]); r2.pack(fill="x", **pad)
@@ -10572,32 +10642,47 @@ class EVETradeApp(tk.Tk):
         lbl(r2, "Min. Item Profit (ISK)",  0)
         lbl(r2, "Min. Order Margin %",     2)
         lbl(r2, "Min. Daily Tradable",     4)
+        lbl(r2, "Sales tax % (medida)",    6)
+        lbl(r2, "Min. ROI ciclo %",        8)
         self._st_min_profit = sv_entry(r2, "5000000", 0, 16)
         self._st_min_margin = sv_entry(r2, "15",      2,  8)
-        self._st_min_daily  = sv_entry(r2, "5",       4,  8)
+        self._st_min_daily  = sv_entry(r2, "150",     4,  8)
+        self._st_tax        = sv_entry(r2, "",        6,  8)
+        self._st_min_cycle  = sv_entry(r2, "2",       8,  8)
+        self._st_tax.trace_add("write", lambda *_: self._st_update_ciclo())
         self._st_use_profit = chkbox(r3, "Ativar Min. Profit",  0, True)
         self._st_use_margin = chkbox(r3, "Ativar Min. Margin",  2, True)
         self._st_use_daily  = chkbox(r3, "Ativar Min. Daily",   4, True)
+        tk.Label(r3, text="Tax vazia = estimada pelo nivel de skill. "
+                          "A medida no journal (ultima venda) manda.",
+                 bg=COLORS["panel"], fg=COLORS["subtext"],
+                 font=("Courier", 9)).grid(row=1, column=6, columnspan=4,
+                                           padx=6, pady=(0, 4), sticky="w")
 
         # ── Risk Profile ───────────────────────────────────────────────────────
         r4 = tk.Frame(tab_rp, bg=COLORS["panel"]); r4.pack(fill="x", **pad)
         r5 = tk.Frame(tab_rp, bg=COLORS["panel"]); r5.pack(fill="x", **pad)
 
-        lbl(r4, "Avg Price Period (dias)", 0)
+        lbl(r4, "Avg Price Period (registros)", 0)
         lbl(r4, "Min. Period ROI %",       2)
         lbl(r4, "Min. B/S Ratio",          4)
         lbl(r4, "Max. B/S Ratio",          6)
-        lbl(r4, "Limit Buy to P.Low %",    8)
-        lbl(r4, "Limit Sell to P.High %", 10)
+        lbl(r4, "Filtro: bid <= P.Low %",  8)
+        lbl(r4, "Filtro: ask >= P.High %", 10)
         self._st_avg_period  = sv_entry(r4, "14",   0, 7)
-        self._st_min_proi    = sv_entry(r4, "15",   2, 7)
-        self._st_min_bvs     = sv_entry(r4, "0.7",  4, 7)
-        self._st_max_bvs     = sv_entry(r4, "1.5",  6, 7)
+        self._st_min_proi    = sv_entry(r4, "0",    2, 7)
+        self._st_min_bvs     = sv_entry(r4, "0",    4, 7)
+        self._st_max_bvs     = sv_entry(r4, "9999", 6, 7)
         self._st_buy_plow    = sv_entry(r4, "-10",   8, 7)
         self._st_sell_phigh  = sv_entry(r4, "-5",   10, 7)
-        self._st_use_proi    = chkbox(r5, "Ativar ROI Periodo",  0, True)
-        self._st_use_bvs     = chkbox(r5, "Ativar B/S Filter",   2, True)
-        self._st_use_plimits = chkbox(r5, "Ativar P.Low/High",   4, True)
+        self._st_use_proi    = chkbox(r5, "Ativar ROI Periodo",  0, False)
+        self._st_use_bvs     = chkbox(r5, "Ativar B/S Filter",   2, False)
+        self._st_use_plimits = chkbox(r5, "Ativar P.Low/High",   4, False)
+        tk.Label(r5, text="Estes dois ultimos DESCARTAM o item — nao mudam "
+                          "o preco usado na conta.",
+                 bg=COLORS["panel"], fg=COLORS["subtext"],
+                 font=("Courier", 9)).grid(row=1, column=6, columnspan=6,
+                                           padx=6, pady=(0, 4), sticky="w")
 
         # ── Barra de acoes ─────────────────────────────────────────────────────
         act = tk.Frame(p, bg=COLORS["bg"])
@@ -10652,10 +10737,12 @@ class EVETradeApp(tk.Tk):
             ("name",             "Item",              200),
             ("purchase_units",   "Compra (un.)",       95),
             ("daily_tradable",   "Vol/Dia",             75),
-            ("sell_units_day",   "Venda/Dia",           80),
             ("bvs_ratio",        "B/S",                 55),
             ("supply_units",     "Oferta",              75),
+            ("bid_depth",        "Prof. buy",           80),
+            ("ask_depth",        "Prof. sell",          80),
             ("dos",              "D.O.S.",              60),
+            ("ciclo_pct",        "Ciclo %",             62),
             ("now_buy_price",    "Buy (ISK)",          115),
             ("now_sell_price",   "Sell (ISK)",         115),
             ("period_avg_price", "Preco Med.",         115),
@@ -10667,7 +10754,7 @@ class EVETradeApp(tk.Tk):
             ("now_margin",       "Margem %",            78),
             ("n_buy_orders",     "Buy Ord.",             68),
             ("n_sell_orders",    "Sell Ord.",            68),
-            ("risk_flag",        "Risco",              210),
+            ("risk_flag",        "Risco",              240),
             ("group_name",       "Grupo",              150),
             ("category_name",    "Categoria",          120),
         ])
@@ -10692,17 +10779,67 @@ class EVETradeApp(tk.Tk):
                  fg=COLORS["subtext"], bg=COLORS["bg"],
                  font=("Courier", 10)).pack(side="right")
 
+        self._st_update_ciclo()
+
+    # ── Station Trader: praça, ciclo e contadores ─────────────────────────────
+
+    def _st_station_values(self, rname: str) -> list:
+        """Opções do seletor de praça: o hub da região + 'região inteira'."""
+        hub = HUB_STATIONS.get(rname)
+        return ([hub[1]] if hub else []) + [ST_REGIAO_LABEL]
+
+    def _st_station_id(self):
+        """id da estação escolhida; None = livro da região inteira."""
+        sel = self._st_station.get()
+        for sid, label in HUB_STATIONS.values():
+            if label == sel:
+                return sid
+        return None
+
+    def _st_regiao_mudou(self, *_):
+        """Trocar a região troca a praça: Jita não vende em Amarr."""
+        w = self._find_entry_widget(self._st_station)
+        if w is None:
+            return
+        vals = self._st_station_values(self._st_reg.get())
+        w.config(values=vals)
+        self._st_station.set(vals[0])
+
+    def _st_update_ciclo(self):
+        """Mostra o custo do ciclo (2×broker + sales tax) que a conta usa."""
+        try:
+            br, ac = self._gskills()
+            rb, rt = _calc_fee_rates(br, ac)
+            txt = self._st_tax.get().strip().replace(",", ".") if hasattr(self, "_st_tax") else ""
+            if txt:
+                try:
+                    rt = max(0.0, min(1.0, float(txt) / 100.0))
+                except ValueError:
+                    pass            # campo invalido: mantem a estimativa por skill
+            self._st_ciclo_lbl.config(
+                text=f"Ciclo: 2x{rb*100:.2f}% broker + {rt*100:.2f}% tax "
+                     f"= {(2*rb + rt)*100:.2f}%")
+        except (ValueError, AttributeError, tk.TclError):
+            pass
+
     def _start_st(self):
         if self._loading_st: return
         rname   = self._st_reg.get()
         br, ac  = self._gskills()
+        tax_txt = self._st_tax.get().strip().replace(",", ".")
+        try:
+            tax = float(tax_txt) if tax_txt else None
+        except ValueError:
+            tax = None          # campo invalido: cai na estimativa por skill
         params  = dict(
             rname      = rname,
+            station    = self._st_station_id(),
             use_csv    = self._st_mode.get().startswith("CSV"),
             days       = max(0.5, self._fread(self._st_days, 3.0)),
             max_cap    = self._fread(self._st_max_cap, 0.0),
-            skip_exp   = self._st_skip_exp.get(),
-            ranged     = self._st_ranged.get(),
+            tax        = tax,
+            min_cycle  = self._fread(self._st_min_cycle, 0.0),
+            bait_dev   = 0.60 if self._st_bait.get() else 0.0,
             min_profit = self._fread(self._st_min_profit, 0.0) if self._st_use_profit.get() else 0.0,
             min_margin = self._fread(self._st_min_margin, 0.0) if self._st_use_margin.get() else 0.0,
             min_daily  = self._fread(self._st_min_daily,  0.0) if self._st_use_daily.get()  else 0.0,
@@ -10736,19 +10873,29 @@ class EVETradeApp(tk.Tk):
                 _orders_mem_cache[rname] = (time.time(), orders)
 
             prog("Analisando oportunidades...")
+            # Nomes: o cache local pode estar vazio (cache_items.json com 8 itens
+            # na medição de 28/11). O SDE em disco resolve sem rede e a tabela
+            # deixa de mostrar type_id.
+            sde = load_sde_types()
+            for tid in {int(o["type_id"]) for o in orders}:
+                if tid not in self._item_cache and tid in sde:
+                    self._item_cache[tid] = sde[tid]
+            stats = {}
             results = station_trader_scan(
                 orders            = orders,
                 region_id         = rid,
                 item_cache        = self._item_cache,
                 broker_rel        = params["br"],
                 accounting        = params["ac"],
+                station_id        = params["station"],
+                tax_rate          = params["tax"],
+                min_cycle_roi     = params["min_cycle"],
+                max_price_dev     = params["bait_dev"],
                 days_of_trade     = params["days"],
                 max_capital       = params["max_cap"],
-                skip_expired      = params["skip_exp"],
                 min_item_profit   = params["min_profit"],
                 min_order_margin  = params["min_margin"],
                 min_daily_tradable= params["min_daily"],
-                use_ranged_buy    = params["ranged"],
                 avg_price_period  = params["avg_period"],
                 min_period_roi    = params["min_proi"],
                 min_bvs           = params["min_bvs"],
@@ -10756,9 +10903,11 @@ class EVETradeApp(tk.Tk):
                 limit_buy_plow    = params["buy_plow"],
                 limit_sell_phigh  = params["sell_phigh"],
                 blacklist         = self._blacklist,
+                stats             = stats,
                 progress_cb       = prog,
             )
             self._st_results = results
+            self._st_stats   = stats
             self.after(0, lambda: (self._st_prog.config(value=100),
                                    self._st_pct.config(text="100%")))
             self.after(0, self._pop_st)
@@ -10795,10 +10944,12 @@ class EVETradeApp(tk.Tk):
                 r["name"],
                 f"{r['purchase_units']:,}",
                 f"{r['daily_tradable']:,.0f}",
-                f"{r['sell_units_day']:,.0f}",
                 f"{r['bvs_ratio']:.2f}",
                 f"{r['supply_units']:,}",
+                f"{r['bid_depth']:,}",
+                f"{r['ask_depth']:,}",
                 f"{r['dos']:.1f}d",
+                f"{r['ciclo_pct']:.2f}",
                 _fi(r["now_buy_price"]),
                 _fi(r["now_sell_price"]),
                 _fi(r["period_avg_price"]),
@@ -10817,15 +10968,28 @@ class EVETradeApp(tk.Tk):
 
         n_hot  = sum(1 for r in self._st_results if r["period_roi"] >= 25 and not r["risk_flag"])
         n_risk = sum(1 for r in self._st_results if r["risk_flag"])
+        st     = getattr(self, "_st_stats", None) or {}
+        extra  = []
+        if st.get("estruturas"):
+            extra.append(f"{st['estruturas']:,} ordens em estrutura")
+        if st.get("fora_estacao"):
+            extra.append(f"{st['fora_estacao']:,} fora da praça")
+        if st.get("isca"):
+            extra.append(f"{st['isca']:,} iscas")
+        if st.get("sem_hist"):
+            extra.append(f"{st['sem_hist']:,} sem histórico")
+        rodape = ("  |  descartado: " + ", ".join(extra)) if extra else ""
         self._st_count.config(
             text=(f"{len(self._st_results)} oportunidades  |  "
-                  f"{n_hot} excelentes (ROI≥25%)  |  {n_risk} com alerta"))
+                  f"{n_hot} excelentes (ROI≥25%)  |  {n_risk} com alerta"
+                  f"{rodape}"))
 
     def _sort_st(self, col):
-        num = {"purchase_units","daily_tradable","sell_units_day","bvs_ratio",
-               "supply_units","dos","now_buy_price","now_sell_price",
-               "period_avg_price","now_profit","period_profit","capital_required",
-               "now_roi","period_roi","now_margin","n_buy_orders","n_sell_orders"}
+        num = {"purchase_units","daily_tradable","bvs_ratio","supply_units",
+               "bid_depth","ask_depth","dos","ciclo_pct","now_buy_price",
+               "now_sell_price","period_avg_price","now_profit","period_profit",
+               "capital_required","now_roi","period_roi","now_margin",
+               "n_buy_orders","n_sell_orders"}
         rev = not self._st_sort_state.get(col, col in num)
         self._st_sort_state = {col: rev}
         self._st_results.sort(
