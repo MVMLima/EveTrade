@@ -384,3 +384,14 @@ def test_lucro_dia_limitado_pela_compra(historico):
     assert r[0]["purchase_units"] == 40
     assert r[0]["unid_dia"] == 40
     assert r[0]["lucro_dia"] == pytest.approx(40 * 44.0)
+
+
+def test_amostra_curta_nao_e_instabilidade(historico):
+    """Duas linhas de histórico não provam estabilidade — contador separado."""
+    historico[34] = serie((2, 1000, 1000), (1, 1000, 1000))
+    ordens = [order(34, 900.0, 100, buy=True), order(34, 1200.0, 500, buy=False)]
+
+    stats = {}
+    assert _scan(ordens, stats=stats, stab_min=0.85, stab_max=1.20) == []
+    assert stats.get("sem_amostra") == 1
+    assert not stats.get("estabilidade")
