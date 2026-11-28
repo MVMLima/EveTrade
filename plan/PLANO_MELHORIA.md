@@ -294,3 +294,27 @@ instável — e a lista curta agora diz de qual dos dois se trata.
 de usar os números de lucro/dia de lá. O valor de referência é o do desktop
 (histórico completo): 154 linhas, topo Imperial Light Token (lucro/dia 171,4M,
 estab 0,99) — livro fino, conferir profundidade antes de postar.
+
+### Resultado do backfill (notebook, 28/11)
+
+`tools/backfill_history.py --region 10000002 --min-rows 30 --threads 8`:
+**5.074 itens gravados, 1.520 sem negociação, 0 erros em 6,3 min**. O script só
+acrescenta (`INSERT OR IGNORE`), não reescreve linha existente.
+
+| | antes | depois |
+|---|---|---|
+| Tipos com 1 linha | 2.608 | 9 |
+| Tipos com linha em 2026-11-20 | 43 | 1.052 |
+| Tipos com ≥ 30 linhas | 13.052 | 14.370 |
+| Descartes por "sem amostra" | 1.048 | 235 |
+| Linhas na tela | 48 | 55 |
+
+**O desktop continua com o banco atrasado** e isso aparece no funil dele: 11.950
+itens caem em `sem_hist` (histórico termina antes da janela de 14 dias), contra
+273 no notebook. As 154 linhas de lá vêm de um subconjunto menor e bem coberto,
+não de um mercado maior. Para igualar: rodar o sync normal (aba Dados & Cache)
+naquela máquina, que baixa os dias faltantes de ~12 mil itens.
+
+**Por que o sync normal não resolvia no notebook:** `sync_history_db` só busca
+dias MAIS NOVOS que o último registro de cada item. Item que entrou com uma linha
+de 27/11 já está "em dia" e nunca ganha histórico — daí o backfill separado.
