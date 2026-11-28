@@ -38,3 +38,4 @@ eve_data/route_export.json
 
 # Testes
 .pytest_cache/
+eve_data/update.log
