@@ -163,3 +163,65 @@ ui/          eve_trade.py passa a só montar abas e chamar evetrade.*
 1. Licença do projeto.
 2. Quais abas você usa de fato (para o P1.4).
 3. Se Previsão/Conviction devem ser escondidos já (P0.4) ou só depois do backtest (P1.3).
+
+---
+
+## 6. Rodada 2026-11-28 — Station Trader (P0)
+
+Base: `main` @ a582ec1, livro de The Forge baixado às 17:32 (-05) com 419.757 ordens
+(33.363 delas em estrutura privada). Todos os números abaixo saíram desse snapshot.
+
+**O que estava errado (medido, não inferido)**
+
+| Defeito | Medição |
+|---|---|
+| `Limit Buy to P.Low %` alterava o custo: `min(bid, p_low*0,9)` | com p_low = 0,01 ISK o custo virava 0,009 e o ROI saía em 65.169.902.812%; 231 de 904 linhas com ROI > 1.000% |
+| Nenhum filtro de praça | 278 de 904 linhas tinham uma das pontas fora do Jita 4-4; 8% do livro em citadel |
+| Sem guarda de isca | bid de 0,01 ISK virava custo e o item entrava no topo |
+| `skip_expired` e `use_ranged_buy` | aceitos na assinatura e nunca lidos — dois checkboxes inertes |
+| `effective_sell` calculado e não usado | "Limit Sell to P.High" não tinha efeito nenhum |
+| `buy_units_day` = `sell_units_day` = `daily_vol` | duas colunas com o mesmo número |
+| `bvs_ratio` por contagem de ordens | docstring dizia volume |
+| `share_region` fixo em 100,0 e `n_sellers` contando praças | rótulos falsos |
+| Default de giro em 5 un/dia | 617 de 904 linhas abaixo de 150/dia |
+
+**O que mudou**
+
+1. Custo = melhor bid da praça; receita = menor anúncio da MESMA praça. Nenhum
+   filtro altera preço — `limit_buy_plow`/`limit_sell_phigh` agora descartam o item.
+2. `station_id` (default Jita 4-4 na UI) e descarte de `location_id >= 10**12`,
+   com contagem do que caiu (`stats`).
+3. Guarda de isca nos dois lados contra a média de 30 registros (0,60× / 1,67×),
+   ligada por default.
+4. Piso de ciclo explícito (`min_cycle_roi`, default 2%): ROI já líquido de
+   2×broker + sales tax, com campo para a tax **medida no journal**.
+5. `bvs_ratio` por volume; `bid_depth`/`ask_depth` a ±3% substituem as duas colunas
+   duplicadas; `purchase_units` limitado pela profundidade e pelo giro.
+6. Defaults revistos: giro 150/dia, ROI de período e B/S desligados (o B/S com base
+   em volume derrubava 342 → 47 linhas sem justificativa econômica).
+7. Coluna `Ciclo %` na tabela e rodapé com o que foi descartado.
+8. Nomes resolvidos pelo SDE em disco quando `cache_items.json` está vazio
+   (medido: 8 entradas) — a tabela mostrava type_id em vez de nome.
+
+**Antes → depois (mesmo livro)**
+
+| | Antes | Depois |
+|---|---|---|
+| Linhas | 904 | 342 |
+| ROI máximo | 65.169.902.812% | 65,5% |
+| Linhas com ROI > 1.000% | 231 | 0 |
+| Linhas com giro < 150/dia | 617 | 0 |
+| Ponta fora da praça | 278 | 0 (41.741 ordens filtradas) |
+| Topo | `Domination EMP XL` (bid 0) | `Gravid Gas Cloud Scoop Mutaplasmid`, 65,5% |
+
+**Verificação contra a ESI ao vivo (book walk na 4-4):** 22999 → 825/1.091 ·
+23045 → 1.975/2.926 · 35660 → 8.724/22.420 — idêntico ao que o scanner imprime.
+
+**Testes:** `tests/test_station_trader.py` (17 casos com valores calculados à mão),
+suíte total em 78 testes, `ruff` limpo.
+
+**Fica para a P1 (não entrou nesta rodada):** ordenação padrão por lucro/dia,
+filtro de `duration == 365` (ordem NPC), med7/med30, período em dias corridos em
+vez de registros e `group_name`/`category_name` no fallback do SDE (o
+`invTypes.csv` traz esses nomes por `groupID`/`categoryID`, que o
+`load_sde_types` não carrega).
