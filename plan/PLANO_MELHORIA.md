@@ -276,3 +276,30 @@ do risco de snapshot: a linha #1 já não existe. Rodar de novo antes de postar.
 **Testes:** 11 casos novos em `tests/test_station_trader.py` (28 no arquivo,
 89 na suíte), `ruff` limpo, GUI conferida sob Xvfb com 48 linhas, nomes, grupo
 ("Ice") e categoria ("Asteroid") preenchidos.
+
+### Correção de leitura (mesma rodada): o número depende da cobertura do histórico
+
+Ao atualizar o app no desktop, a mesma tela devolveu **154 linhas** contra as 48
+do notebook. Não era divergência de código — era o banco de histórico:
+
+| | Notebook | Desktop .12 |
+|---|---|---|
+| Tipos com linha em 2026-11-27 | 18.074 | 171 |
+| Tipos com linha em 2026-11-20 | 43 | 3.496 |
+| Total de tipos (The Forge) | 18.118 | 16.242 |
+
+O notebook tem o **dia mais recente para quase todo mundo e quase nada de
+histórico**; o desktop tem o contrário (**histórico fundo, último dia parcial**).
+Com uma linha por item na janela de 14 dias, `giro = volume/14` subestima e o
+filtro de estabilidade roda em cima de amostra de 1 dia. Consequências medidas
+no notebook: 3.531 descartes por volume e 1.048 por "sem amostra".
+
+O que mudou por causa disso: o filtro de estabilidade agora separa
+**`sem_amostra`** (menos de 3 linhas na janela) de **`estabilidade`** (med7/med30
+fora da faixa), e o rodapé mostra os dois. Item sem histórico não é item
+instável — e a lista curta agora diz de qual dos dois se trata.
+
+**Pendência operacional:** sincronizar o histórico do notebook (The Forge) antes
+de usar os números de lucro/dia de lá. O valor de referência é o do desktop
+(histórico completo): 154 linhas, topo Imperial Light Token (lucro/dia 171,4M,
+estab 0,99) — livro fino, conferir profundidade antes de postar.
