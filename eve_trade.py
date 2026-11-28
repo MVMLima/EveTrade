@@ -19,6 +19,7 @@ import requests.adapters
 import csv
 import os
 import io
+import sys
 import json
 import time
 import math
@@ -17116,6 +17117,42 @@ class EVETradeApp(tk.Tk):
                       ("region", "Região")])
         self._export_table("IND. SCANNER", headers, self._iscan_results, "ind_scanner")
 
+def _atualizar_antes_de_abrir():
+    """Instala commit novo do GitHub antes de montar a janela.
+
+    Tem de rodar ANTES do Tk: o pull troca arquivos já importados, então o
+    processo se substitui com os.execv e a UI nasce com o código novo.
+    EVETRADE_SEM_UPDATE=1 desliga (testes, execução headless).
+    EVETRADE_REINICIADO=1 marca o processo que já reiniciou — sem isso um pull
+    em que o HEAD não muda entraria em laço.
+    """
+    if os.environ.get("EVETRADE_SEM_UPDATE") == "1" or os.environ.get("EVETRADE_REINICIADO") == "1":
+        return
+    try:
+        from evetrade.updater import checar_e_atualizar, instalar_requisitos
+        r = checar_e_atualizar()
+    except Exception as exc:                      # noqa: BLE001 — nunca impedir a abertura
+        print("EveTrade: verificação de versão falhou — %s" % exc, file=sys.stderr)
+        return
+    if not r.get("atualizado"):
+        if r.get("motivo"):
+            print("EveTrade: não atualizei — %s" % r["motivo"], file=sys.stderr)
+        return
+    print(f"EveTrade: atualizado {r['de']} → {r['para']} ({r['commits']} commit(s), "
+          f"branch {r['branch']})", flush=True)
+    if r.get("precisa_pip"):
+        dep = instalar_requisitos()
+        if not dep["ok"]:
+            print("EveTrade: requirements.txt mudou e o pip falhou (%s) — abrindo a versão "
+                  "anterior. Rode: %s -m pip install -r requirements.txt"
+                  % (dep["motivo"], sys.executable), file=sys.stderr)
+            return
+        print("EveTrade: dependências instaladas", flush=True)
+    os.environ["EVETRADE_REINICIADO"] = "1"
+    os.execv(sys.executable, [sys.executable] + sys.argv)
+
+
 if __name__ == "__main__":
+    _atualizar_antes_de_abrir()
     app = EVETradeApp()
     app.mainloop()
