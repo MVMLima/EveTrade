@@ -4676,7 +4676,7 @@ def station_trader_scan(
     por item; o cálculo roda em 20 threads.
 
     `stats` (dict opcional) recebe os contadores da triagem: ordens, estruturas,
-    fora_estacao, sem_hist, isca, estabilidade, npc, bvs, volume, margem,
+    fora_estacao, sem_hist, isca, estabilidade, sem_amostra, npc, bvs, volume, margem,
     roi_ciclo, roi_periodo, p_limites, unidades, lucro, resultado, além de
     `janela` ("dias" ou "registros") e `hist_ultima_data`. Serve para a UI dizer
     o que foi descartado em vez de devolver lista curta sem explicação.
@@ -4806,7 +4806,12 @@ def station_trader_scan(
         med30 = _mediana(v30) if v30 else 0.0
         stab  = (med7 / med30) if med30 > 0 else 0.0
         if stab_min > 0 and stab_max > 0:
-            if len(v7) < 3 or len(v30) < 3 or not (stab_min <= stab <= stab_max):
+            # Amostra curta não é instabilidade: banco de histórico parcial (uma
+            # linha por item) derruba o item aqui. Contadores separados para a UI
+            # poder dizer "falta histórico" em vez de "preço instável".
+            if len(v7) < 3 or len(v30) < 3:
+                return "sem_amostra"
+            if not (stab_min <= stab <= stab_max):
                 return "estabilidade"
 
         # ── Guarda de isca: preço contra a própria média de 30 dias ─────────────
@@ -11143,6 +11148,8 @@ class EVETradeApp(tk.Tk):
             extra.append(f"{st['isca']:,} iscas")
         if st.get("estabilidade"):
             extra.append(f"{st['estabilidade']:,} fora da estabilidade")
+        if st.get("sem_amostra"):
+            extra.append(f"{st['sem_amostra']:,} sem amostra de preço")
         if st.get("npc"):
             extra.append(f"{st['npc']:,} de ordem NPC")
         if st.get("sem_hist"):
