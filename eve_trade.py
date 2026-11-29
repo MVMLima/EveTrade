@@ -18,6 +18,8 @@ import requests
 import requests.adapters
 import csv
 import os
+import io
+import sys
 import json
 import time
 import math
@@ -45,8 +47,12 @@ from evetrade.core import (  # noqa: E402
     calc_lucro_dia,
     calculate_industry_cost,
     find_routes,
+    isk_per_hour,
     margin_candidates,
     match_orders_granular,
+    mineral_opportunity,
+    plan_lot,
+    production_time_seconds,
     select_by_volume,
 )
 from evetrade.core import RISK_DAYS as _RISK_DAYS  # noqa: E402
@@ -796,10 +802,27 @@ MARKET_ITEMS = [
     (32880, "Cerebral Accelerator"),
 ]
 
-def fetch_live_price(region_id: int, type_id: int):
+def _filtrar_livro_estacao(orders: list, station_id: int | None) -> list:
+    """
+    Mantém só ordens da estação pedida (None = região inteira).
+
+    O livro regional mistura estação NPC e citadel: o menor anúncio pode estar
+    numa estrutura onde o usuário não atraca, e a margem calculada sobre ele é
+    fantasia. Jita 4-4 (estação NPC) = 60003760.
+    """
+    if not station_id:
+        return orders
+    alvo = int(station_id)
+    return [o for o in orders if int(o.get("location_id") or 0) == alvo]
+
+
+def fetch_live_price(region_id: int, type_id: int, station_id: int | None = None):
     """
     Retorna dict {sell_min, buy_max, spread_pct, vol_7d, net_pct, score}
     para um type_id numa regiao. Historico vem do cache com TTL 1h (O1/C1).
+
+    station_id filtra o livro por estação (ex.: 60003760 = Jita 4-4). Sem ele,
+    vale a região inteira — útil para rota, enganoso para produção.
     """
     try:
         url = f"{ESI_BASE}/markets/{region_id}/orders/"
@@ -808,7 +831,9 @@ def fetch_live_price(region_id: int, type_id: int):
         r = _get_session().get(url, params=params, timeout=10)
         if r.status_code != 200:
             return None
-        orders = r.json()
+        orders = _filtrar_livro_estacao(r.json(), station_id)
+        if not orders:
+            return None
     except Exception:
         return None
 
@@ -3296,8 +3321,15 @@ def _get_bp_db():
                 activity_id INTEGER NOT NULL DEFAULT 1,
                 prod_tid    INTEGER NOT NULL,
                 qty_per_run INTEGER NOT NULL DEFAULT 1,
+                time_sec    INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (bp_tid, activity_id)
             )""")
+        # Migração: bancos criados antes da coluna time_sec (tempo de produção)
+        prod_cols = {r[1] for r in conn.execute(
+            "PRAGMA table_info(hoboleaks_products)").fetchall()}
+        if "time_sec" not in prod_cols:
+            conn.execute("ALTER TABLE hoboleaks_products "
+                         "ADD COLUMN time_sec INTEGER NOT NULL DEFAULT 0")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS hoboleaks_sync (
                 key       TEXT PRIMARY KEY,
@@ -3399,6 +3431,7 @@ def _load_local_sql_bz2(progress_cb=None) -> bool:
         conn = _get_bp_db()
         conn.execute("DELETE FROM hoboleaks_idx")
         conn.execute("DELETE FROM hoboleaks_products")
+        _invalidate_tempo_sync(conn)
 
         # Insere materiais em lote — eficiente para 36k+ registros
         mat_rows = [
@@ -3444,15 +3477,15 @@ _SDE_TTL = 7 * 86_400   # 7 dias
 
 # ── Fontes do SDE ──────────────────────────────────────────────────────────────
 _SDE_SOURCES = {
-    # everef.net — espelho comunitário do SDE, mantido por Squizz
+    # Fuzzwork — dump CSV oficial da SDE (fonte primária: verificada 25/11/2026.
+    # Os antigos endpoints typematerials.php e blueprint/api respondem 404.)
+    "fuzzwork_mat_csv":  "https://www.fuzzwork.co.uk/dump/latest/csv/industryActivityMaterials.csv",
+    "fuzzwork_prod_csv": "https://www.fuzzwork.co.uk/dump/latest/csv/industryActivityProducts.csv",
+    # everef.net e Hoboleaks — URLs mortas desde 2026 (mantidas só p/ diagnóstico)
     "everef_materials": "https://data.everef.net/industry/blueprints/latest/industry-activity-materials.json",
     "everef_products":  "https://data.everef.net/industry/blueprints/latest/industry-activity-products.json",
-    # Hoboleaks — outro espelho, URLs alternativas a tentar
     "hoboleaks_mat_1":  "https://sde.hoboleaks.space/tq/industryActivityMaterials.json",
-    "hoboleaks_mat_2":  "https://sde.hoboleaks.space/tq/industryactivitymaterials.json",
-    "hoboleaks_mat_3":  "https://hoboleaks.space/tq/industryActivityMaterials.json",
     "hoboleaks_prod_1": "https://sde.hoboleaks.space/tq/industryActivityProducts.json",
-    "hoboleaks_prod_2": "https://sde.hoboleaks.space/tq/industryactivityproducts.json",
     # CCP SDE oficial — ZIP com blueprints.yaml dentro
     "ccp_sde_zip":      "https://eve-static-data-export.s3-eu-west-1.amazonaws.com/tranquility/sde.zip",
 }
@@ -3488,6 +3521,124 @@ _HARDCODED_BP: dict = {
 }
 
 
+# ── Tempo de produção por blueprint ───────────────────────────────────────────
+# O dump CSV do Fuzzwork não traz o tempo do job, e o ZIP da CCP tem 112 MB.
+# O pacote do everef (espelho do SDE do Hoboleaks) entrega o mesmo dado em
+# ~700 KB: ``blueprints.json`` com ``activities.manufacturing.time`` em segundos.
+_TIME_SDE_URL = "https://data.everef.net/hoboleaks-sde/hoboleaks-sde-latest.tar.xz"
+_TIME_SDE_TTL = _SDE_TTL   # 7 dias
+
+
+def _invalidate_tempo_sync(conn):
+    """Zera o TTL do tempo quando a tabela de produtos é recriada.
+
+    Sem isso o tempo ficaria gravado como 'sincronizado' com a coluna zerada,
+    e o scanner mostraria duração desconhecida por uma semana.
+    """
+    try:
+        conn.execute("DELETE FROM hoboleaks_sync WHERE key='tempo'")
+    except Exception as _e:
+        log.debug("_invalidate_tempo_sync: %s", _e)
+
+
+def _sde_tempo_is_fresh() -> bool:
+    """True se os tempos de produção foram sincronizados dentro do TTL."""
+    try:
+        row = _get_bp_db().execute(
+            "SELECT synced_at FROM hoboleaks_sync WHERE key='tempo'").fetchone()
+        return bool(row and (time.time() - row[0]) < _TIME_SDE_TTL)
+    except Exception:
+        return False
+
+
+def _sde_try_download_tempo(progress_cb=None) -> bool:
+    """Baixa o pacote everef/Hoboleaks e grava o tempo base de cada blueprint.
+
+    Só preenche ``time_sec`` (e o produto, quando faltar) — materiais continuam
+    vindo do índice normal. Falha silenciosa: sem tempo o scanner ainda mostra
+    custo e ROI, apenas com as duas colunas novas em branco.
+    """
+    import tarfile
+
+    if progress_cb:
+        progress_cb("⟳ Baixando tempos de produção do SDE (~700 KB)...")
+    try:
+        r = _get_session().get(_TIME_SDE_URL, timeout=120)
+        if r.status_code != 200:
+            log.warning("SDE tempo HTTP %s", r.status_code)
+            return False
+        buf = io.BytesIO(r.content)
+        with tarfile.open(fileobj=buf, mode="r:xz") as tf:
+            member = next((m for m in tf.getmembers()
+                           if m.name.endswith("/blueprints.json")
+                           or m.name == "blueprints.json"), None)
+            if member is None:
+                log.warning("blueprints.json ausente no pacote do everef")
+                return False
+            fh = tf.extractfile(member)
+            if fh is None:
+                log.warning("blueprints.json ilegível no pacote do everef")
+                return False
+            blueprints = json.load(fh)
+    except Exception as _e:
+        log.warning("SDE tempo download: %s", _e)
+        return False
+
+    if not isinstance(blueprints, dict):
+        return False
+
+    rows = []
+    for bp_tid, bp_data in blueprints.items():
+        if not isinstance(bp_data, dict):
+            continue
+        mfg = (bp_data.get("activities") or {}).get("manufacturing") or {}
+        sec = int(mfg.get("time") or 0)
+        prods = mfg.get("products") or []
+        prod_tid = int(prods[0].get("typeID") or 0) if prods else 0
+        qty = int(prods[0].get("quantity") or 1) if prods else 1
+        if sec > 0:
+            rows.append((int(bp_tid), prod_tid, qty, sec))
+
+    if not rows:
+        log.warning("SDE tempo: nenhum tempo de fabricação no pacote")
+        return False
+
+    try:
+        conn = _get_bp_db()
+        conn.executemany(
+            "INSERT INTO hoboleaks_products "
+            "(bp_tid, activity_id, prod_tid, qty_per_run, time_sec) "
+            "VALUES (?,1,?,?,?) "
+            "ON CONFLICT(bp_tid, activity_id) DO UPDATE SET "
+            "time_sec=excluded.time_sec, "
+            "prod_tid=CASE WHEN hoboleaks_products.prod_tid>0 "
+            "THEN hoboleaks_products.prod_tid ELSE excluded.prod_tid END",
+            rows)
+        conn.execute(
+            "INSERT OR REPLACE INTO hoboleaks_sync(key, synced_at) VALUES (?,?)",
+            ("tempo", int(time.time())))
+        conn.commit()
+        log.info("SDE tempo indexado: %d blueprints", len(rows))
+        if progress_cb:
+            progress_cb(f"✓ Tempos de produção: {len(rows):,} blueprints")
+        return True
+    except Exception as _e:
+        log.warning("SDE tempo indexação: %s", _e)
+        return False
+
+
+def _sde_times_map() -> dict:
+    """{bp_tid: segundos base por run} do índice local."""
+    try:
+        conn = _get_bp_db()
+        return {r[0]: r[1] for r in conn.execute(
+            "SELECT bp_tid, time_sec FROM hoboleaks_products "
+            "WHERE activity_id=1 AND time_sec>0").fetchall()}
+    except Exception as _e:
+        log.debug("_sde_times_map: %s", _e)
+        return {}
+
+
 def _sde_is_fresh() -> bool:
     """Verifica se o índice SDE local está recente."""
     try:
@@ -3505,6 +3656,79 @@ def _sde_has_data() -> bool:
         row = _get_bp_db().execute("SELECT COUNT(*) FROM hoboleaks_idx").fetchone()
         return bool(row and row[0] > 0)
     except Exception:
+        return False
+
+
+def _sde_try_download_fuzzwork_csv(progress_cb=None) -> bool:
+    """
+    Baixa o dump CSV da SDE do Fuzzwork e indexa materiais/produtos no SQLite.
+
+    Fonte primária desde 25/11/2026: os endpoints antigos
+    (typematerials.php, blueprint/api, everef JSON, hoboleaks) estão mortos.
+    Dois arquivos pequenos (~0,9 MB + 0,15 MB), sem dependência externa.
+    """
+    import csv
+    import io
+
+    def _fetch_csv(key: str) -> list:
+        url = _SDE_SOURCES[key]
+        if progress_cb:
+            progress_cb(f"⟳ Baixando {url.rsplit('/', 1)[-1]}...")
+        r = _get_session().get(url, timeout=120)
+        if r.status_code != 200:
+            log.warning("SDE fuzzwork %s HTTP %s", url, r.status_code)
+            return []
+        # BOM (utf-8-sig) é obrigatório: utf-8 puro traz '\ufeff"typeID"' como chave
+        text = r.content.decode("utf-8-sig")
+        return list(csv.DictReader(io.StringIO(text)))
+
+    try:
+        mat_csv = _fetch_csv("fuzzwork_mat_csv")
+        prod_csv = _fetch_csv("fuzzwork_prod_csv")
+    except Exception as _e:
+        log.warning("SDE fuzzwork CSV: %s", _e)
+        return False
+
+    if not mat_csv:
+        return False
+
+    mat_rows = [
+        (int(e["typeID"]), int(e["activityID"]),
+         int(e["materialTypeID"]), int(e["quantity"]))
+        for e in mat_csv
+        if int(e["typeID"]) > 0 and int(e.get("materialTypeID") or 0) > 0
+    ]
+    prod_rows = [
+        (int(e["typeID"]), int(e["activityID"]),
+         int(e["productTypeID"]), int(e["quantity"]))
+        for e in prod_csv
+        if int(e["typeID"]) > 0 and int(e.get("productTypeID") or 0) > 0
+    ]
+    if not mat_rows:
+        return False
+
+    try:
+        conn = _get_bp_db()
+        conn.execute("DELETE FROM hoboleaks_idx")
+        conn.execute("DELETE FROM hoboleaks_products")
+        _invalidate_tempo_sync(conn)
+        conn.executemany("INSERT OR IGNORE INTO hoboleaks_idx VALUES (?,?,?,?)", mat_rows)
+        if prod_rows:
+            conn.executemany(
+                "INSERT OR IGNORE INTO hoboleaks_products "
+                "(bp_tid, activity_id, prod_tid, qty_per_run) VALUES (?,?,?,?)",
+                prod_rows)
+        conn.execute(
+            "INSERT OR REPLACE INTO hoboleaks_sync(key, synced_at) VALUES (?,?)",
+            ("materials", int(time.time())))
+        conn.commit()
+        log.info("SDE fuzzwork indexado: %d materiais, %d produtos",
+                 len(mat_rows), len(prod_rows))
+        if progress_cb:
+            progress_cb(f"✓ SDE indexado: {len(mat_rows):,} materiais")
+        return True
+    except Exception as _e:
+        log.warning("SDE fuzzwork indexing: %s", _e)
         return False
 
 
@@ -3583,6 +3807,7 @@ def _sde_try_download_flat_json(mat_urls: list, prod_urls: list,
         conn = _get_bp_db()
         conn.execute("DELETE FROM hoboleaks_idx")
         conn.execute("DELETE FROM hoboleaks_products")
+        _invalidate_tempo_sync(conn)
 
         mat_rows = [
             (int(e.get("blueprintTypeID", 0)), int(e.get("activityID", 1)),
@@ -3599,7 +3824,10 @@ def _sde_try_download_flat_json(mat_urls: list, prod_urls: list,
                 for e in products_list
                 if int(e.get("blueprintTypeID", 0)) > 0 and int(e.get("productTypeID", 0)) > 0
             ]
-            conn.executemany("INSERT OR IGNORE INTO hoboleaks_products VALUES (?,?,?,?)", prod_rows)
+            conn.executemany(
+                "INSERT OR IGNORE INTO hoboleaks_products "
+                "(bp_tid, activity_id, prod_tid, qty_per_run) VALUES (?,?,?,?)",
+                prod_rows)
 
         conn.execute(
             "INSERT OR REPLACE INTO hoboleaks_sync(key, synced_at) VALUES (?,?)",
@@ -3676,6 +3904,7 @@ def _sde_try_download_ccp_zip(progress_cb=None) -> bool:
         conn = _get_bp_db()
         conn.execute("DELETE FROM hoboleaks_idx")
         conn.execute("DELETE FROM hoboleaks_products")
+        _invalidate_tempo_sync(conn)
 
         mat_rows  = []
         prod_rows = []
@@ -3695,7 +3924,10 @@ def _sde_try_download_ccp_zip(progress_cb=None) -> bool:
                     prod_rows.append((int(bp_tid), 1, int(prod_tid), int(qty)))
 
         conn.executemany("INSERT OR IGNORE INTO hoboleaks_idx VALUES (?,?,?,?)", mat_rows)
-        conn.executemany("INSERT OR IGNORE INTO hoboleaks_products VALUES (?,?,?,?)", prod_rows)
+        conn.executemany(
+            "INSERT OR IGNORE INTO hoboleaks_products "
+            "(bp_tid, activity_id, prod_tid, qty_per_run) VALUES (?,?,?,?)",
+            prod_rows)
         conn.execute("INSERT OR REPLACE INTO hoboleaks_sync(key, synced_at) VALUES (?,?)",
                      ("materials", int(time.time())))
         conn.commit()
@@ -3712,25 +3944,26 @@ def _sde_download_and_index(progress_cb=None) -> bool:
     """
     Sincroniza o índice SDE local tentando as fontes em ordem de preferência:
       1. Arquivo local industryActivityMaterials.sql.bz2 (instantâneo, sem rede)
-      2. everef.net JSON (espelho comunitário)
-      3. Hoboleaks SDE JSON (múltiplas URLs variantes)
+      2. Dump CSV do Fuzzwork (fonte primária remota — funciona)
+      3. everef.net / Hoboleaks JSON (URLs históricas, hoje 404)
       4. CCP SDE ZIP oficial (download pesado, último recurso)
     """
     # 1. Arquivo local .sql.bz2 (mais rápido, sem rede)
     if _load_local_sql_bz2(progress_cb):
         return True
 
-    # 2 e 3. Fontes JSON remotas
+    # 2. Dump CSV do Fuzzwork — sem PyYAML, dois arquivos pequenos
+    if _sde_try_download_fuzzwork_csv(progress_cb):
+        return True
+
+    # 3. Fontes JSON remotas (mantidas como diagnóstico)
     mat_urls = [
         _SDE_SOURCES["everef_materials"],
         _SDE_SOURCES["hoboleaks_mat_1"],
-        _SDE_SOURCES["hoboleaks_mat_2"],
-        _SDE_SOURCES["hoboleaks_mat_3"],
     ]
     prod_urls = [
         _SDE_SOURCES["everef_products"],
         _SDE_SOURCES["hoboleaks_prod_1"],
-        _SDE_SOURCES["hoboleaks_prod_2"],
     ]
     if _sde_try_download_flat_json(mat_urls, prod_urls, progress_cb):
         return True
@@ -3983,7 +4216,8 @@ def fetch_blueprint_materials(type_id: int,
             "prod_tid": 0, "source": "error"}
 
 
-def fetch_material_prices_bulk(type_ids: list, region_id: int = 10000002) -> dict:
+def fetch_material_prices_bulk(type_ids: list, region_id: int = 10000002,
+                               station_id: int | None = None) -> dict:
     """
     Busca preços de mercado para múltiplos materiais em paralelo.
 
@@ -3995,12 +4229,13 @@ def fetch_material_prices_bulk(type_ids: list, region_id: int = 10000002) -> dic
     Parâmetros:
       type_ids  — lista de type_ids dos materiais
       region_id — ID da região de mercado (padrão: The Forge / Jita = 10000002)
+      station_id — filtra o livro por estação (60003760 = Jita 4-4); None = região
     """
     results: dict = {}
     lock = threading.Lock()
 
     def _fetch_one(tid: int):
-        data = fetch_live_price(region_id, tid)
+        data = fetch_live_price(region_id, tid, station_id=station_id)
         if data:
             with lock:
                 results[tid] = {
@@ -6424,6 +6659,26 @@ class EVETradeApp(tk.Tk):
             log.debug("silenced: %s", _e)
         return str(v)
 
+    @staticmethod
+    def _fmt_duracao(seconds: int) -> str:
+        """Duração legível: '45s', '12m 30s', '3h 05m', '2d 04h'. 0 = desconhecido."""
+        try:
+            seconds = int(seconds)
+        except (TypeError, ValueError):
+            return "—"
+        if seconds <= 0:
+            return "—"
+        dias, resto = divmod(seconds, 86400)
+        horas, resto = divmod(resto, 3600)
+        minutos, segs = divmod(resto, 60)
+        if dias:
+            return f"{dias}d {horas:02d}h"
+        if horas:
+            return f"{horas}h {minutos:02d}m"
+        if minutos:
+            return f"{minutos}m {segs:02d}s"
+        return f"{segs}s"
+
     def _set_status(self, msg):
         # M9: aceita string ou tupla (done, total, msg)
         if isinstance(msg, tuple):
@@ -6575,6 +6830,7 @@ class EVETradeApp(tk.Tk):
             ("dst_vol_demand", "Qtd destino",        75),
             ("vol_realizavel", "Qtd realizavel",      75),
             ("unid_executavel","Unid. exec.",         80),
+            ("m3_executavel",  "m³ exec.",            80),
             ("roi",            "ROI %",              65),
             ("buy_price",      "Compra (ISK)",      115),
             ("sell_price",     "Venda (ISK)",       115),
@@ -6706,6 +6962,7 @@ class EVETradeApp(tk.Tk):
                 self._fmt(r.get("dst_vol_demand",0),"int"),
                 self._fmt(r.get("vol_realizavel",0),"int"),
                 self._fmt(r.get("unid_executavel",0),"int"),
+                self._fmt(r.get("m3_executavel",0),  "vol"),
                 self._fmt(r["roi"],                  "pct"),
                 self._fmt(r["buy_price"],            "isk"),
                 self._fmt(r["sell_price"],           "isk"),
@@ -6724,7 +6981,7 @@ class EVETradeApp(tk.Tk):
     _R_COL_NAMES = {
         "name":"Item","station":"Estacao (compra)","dst_station":"Estacao (venda)",
         "dst_vol_demand":"Qtd destino","vol_realizavel":"Qtd realizavel",
-        "unid_executavel":"Unid. exec.","roi":"ROI %",
+        "unid_executavel":"Unid. exec.","m3_executavel":"m³ exec.","roi":"ROI %",
         "buy_price":"Compra (ISK)","sell_price":"Venda (ISK)","profit_unit":"Lucro/un",
         "lucro_total":"Lucro Total","lucro_garantido":"Lucro exec. (líq.)",
         "lucro_dia":"Lucro/Dia","reposicoes_dia":"Lotes/dia","capital":"Capital (ISK)",
@@ -9873,11 +10130,15 @@ class EVETradeApp(tk.Tk):
         except ValueError:
             messagebox.showerror("Erro", "Parâmetros inválidos."); return
         rname = self._ind_reg.get()
+        try:
+            prod_tid = int(self._ind_prod_tid.get().strip())
+        except ValueError:
+            prod_tid = None
         params = dict(qty=qty_p_run, runs=runs, me=me,
                       fac_tax=fac_tax, ci=ci,
                       str_mat=str_mat, str_job=str_job,
                       mkt_price=mkt_price, want_qty=want_qty,
-                      region_name=rname)
+                      region_name=rname, prod_tid=prod_tid)
         self._loading_ind = True
         self._ind_btn.config(state="disabled")
         self._ind_spin.start(10)
@@ -9960,6 +10221,7 @@ class EVETradeApp(tk.Tk):
                     f"Prejuízo de {abs(result['profit_unit']):,.4f} ISK/un. "
                     "Reduza o Cost Index ou aguarde valorização.")
 
+            self._ind_viability(result, params, materials)
             self._ind_result = result
             _ensure_names([m["type_id"] for m in materials], self._item_cache)
             self.after(0, self._pop_ind)
@@ -9971,6 +10233,63 @@ class EVETradeApp(tk.Tk):
             self._loading_ind = False
             self.after(0, lambda: (self._ind_btn.config(state="normal"),
                                    self._ind_spin.stop()))
+
+    def _ind_viability(self, result: dict, params: dict, materials: list):
+        """Preenche result["lote"] e result["oportunidade"].
+
+        Erro aqui não pode derrubar o cálculo de custo: a exceção vira
+        result["viab_erro"] e a seção some do relatório.
+        """
+        try:
+            rid = REGIONS.get(params.get("region_name", ""))
+            if not rid:
+                return
+            # Dimensionamento: volume médio de 90 dias do produto no hub
+            prod_tid = params.get("prod_tid")
+            if prod_tid:
+                stats = _history_stats(_get_hist_cached(rid, prod_tid)) or {}
+                result["lote"] = plan_lot(stats.get("avg_vol_90"),
+                                          params.get("want_qty", 0))
+            # Custo de oportunidade: preço de venda direta dos materiais
+            un = result.get("product_qty_total", 0)
+            if result.get("market_price", 0) > 0 and un > 0 and result.get("materials"):
+                futuros = fetch_material_prices_bulk(
+                    [m["type_id"] for m in result["materials"]], rid)
+                bid = {tid: p.get("buy_max", 0) for tid, p in futuros.items()}
+                result["oportunidade"] = mineral_opportunity(
+                    result["materials"], bid,
+                    gross_revenue=result["market_price"] * un,
+                    job_cost=result["total_job_cost"],
+                    units=un)
+        except Exception as exc:
+            log.debug("viabilidade industrial indisponível", exc_info=True)
+            result["viab_erro"] = str(exc)
+
+    def _ind_viab_text(self, r: dict) -> str:
+        out = ""
+        lote = r.get("lote")
+        if lote:
+            out += f"\n  ── DIMENSIONAMENTO POR DEMANDA ──────────────────────────\n"
+            if lote.get("confiavel"):
+                out += (f"  Volume do hub:        {lote['daily_volume']:>14,.1f} un/dia\n"
+                        f"  Fatia aceita ({lote['max_share']*100:.0f}%):   {lote['lote_teto']:>14,} un\n"
+                        f"  Lote recomendado:     {lote['lote_recomendado']:>14,} un\n"
+                        f"  Escoamento estimado:  {lote['dias_escoamento']:>14,.1f} dias\n")
+                if lote.get("excede"):
+                    out += f"  ⚠ {lote['aviso']}\n"
+            else:
+                out += f"  {lote['aviso']}\n"
+        op = r.get("oportunidade")
+        if op:
+            out += (f"\n  ── CUSTO DE OPORTUNIDADE DO MINERAL ─────────────────────\n"
+                    f"  Mineral vendido direto:{op['mineral_value']:>15,.0f} ISK\n"
+                    f"  Receita líq. produto: {op['net_revenue']:>15,.0f} ISK\n"
+                    f"  Job cost:             {op['job_cost']:>15,.0f} ISK\n"
+                    f"  Valor agregado:       {op['value_added']:>+15,.0f} ISK\n"
+                    f"  {op['verdict']} — {op['aviso']}\n")
+        if r.get("viab_erro"):
+            out += f"\n  (viabilidade indisponível: {r['viab_erro']})\n"
+        return out
 
     def _pop_ind(self):
         """
@@ -9998,6 +10317,7 @@ class EVETradeApp(tk.Tk):
         runs_n     = r.get("runs", 1)
         # qty_per_run = total produzido / runs
         qty_per_run = qty_total // runs_n if runs_n > 0 else qty_total
+        viab_txt = self._ind_viab_text(r)
 
         text = (
             f"{'═'*64}\n"
@@ -10039,6 +10359,7 @@ class EVETradeApp(tk.Tk):
             f"  Receita (buy_max×qtd):{r.get('buy_cost_total',0):>18,.2f} ISK\n"
             f"  {saves_lbl:<24}{saves_str:>16}\n"
             f"  Lucro total estimado: {tot_profit:>+18,.0f} ISK\n"
+            + viab_txt
         )
         self._ind_result_lbl.config(text=text, fg=color)
 
@@ -15316,6 +15637,7 @@ class EVETradeApp(tk.Tk):
         "edp":          "EDP (ISK/dia)",
         "sell_vol":     "Vol Venda",
         "buy_vol":      "Vol Compra",
+        "dias_oferta":  "Dias Oferta",
     }
 
     def _build_tab_mm(self):
@@ -15385,6 +15707,7 @@ class EVETradeApp(tk.Tk):
             ("edp",          "EDP (ISK/dia)",      130),
             ("sell_vol",     "Vol Venda",           80),
             ("buy_vol",      "Vol Compra",          80),
+            ("dias_oferta",  "Dias Oferta",         80),
         ])
         for cid in self._MM_COLS:
             self._mm_tree.heading(cid, text=self._MM_COLS[cid],
@@ -15490,12 +15813,13 @@ class EVETradeApp(tk.Tk):
                 edp,
                 self._fmt(r["sell_vol"],     "int"),
                 self._fmt(r["buy_vol"],      "int"),
+                (f"{r['dias_oferta']:.1f}" if r.get("dias_oferta") is not None else "--"),
             ))
         self._mm_count.config(text=f"{len(self._mm_results)} itens")
 
     def _sort_mm(self, col):
         num = {"ps","pb","gross_margin","net_margin","profit_unit",
-               "avg_vol_90","edp","sell_vol","buy_vol"}
+               "avg_vol_90","edp","sell_vol","buy_vol","dias_oferta"}
         rev = not self._mm_sort_state.get(col, False)
         self._mm_sort_state = {col: rev}
         self._mm_results.sort(
@@ -16516,6 +16840,8 @@ class EVETradeApp(tk.Tk):
         "buy_max":      "Buy Max (ISK)",
         "profit_unit":  "Lucro/un (ISK)",
         "roi":          "ROI %",
+        "time_h":       "Tempo do job",
+        "isk_h":        "ISK/h",
         "mat_cost":     "Mat. Total (ISK)",
         "runs":         "Runs",
         "qty_total":    "Qtd Prod.",
@@ -16539,6 +16865,10 @@ class EVETradeApp(tk.Tk):
         self._iscan_runs   = self._entry(top, "1",  0, 5, 5)
         self._lbl(top, "Max blueprints",  0, 6)
         self._iscan_max    = self._entry(top, "200", 0, 7, 6)
+        self._lbl(top, "TE (0-20)",       0, 8)
+        self._iscan_te     = self._entry(top, "0",  0, 9, 5)
+        self._lbl(top, "Bônus tempo %",   0, 10)
+        self._iscan_tbonus = self._entry(top, "0",  0, 11, 5)
 
         # Linha 1: parâmetros financeiros e filtros
         self._lbl(top, "Facility Tax %",  1, 0)
@@ -16612,6 +16942,12 @@ class EVETradeApp(tk.Tk):
                            activebackground=COLORS["panel"],
                            font=("Courier", 10)).pack(side="left", padx=6)
 
+        tk.Label(chk_fr,
+                 text="  Tempo = base SDE x runs x (1-TE/100) x (1-bonus)."
+                      " Bonus tempo soma estrutura + rig + skills (Industry 4%/nivel).",
+                 bg=COLORS["panel"], fg=COLORS["subtext"],
+                 font=("Courier", 9)).pack(side="left", padx=10)
+
 
         # ── Barra de ações ────────────────────────────────────────────────────
         act = tk.Frame(p, bg=COLORS["bg"])
@@ -16666,6 +17002,8 @@ class EVETradeApp(tk.Tk):
             ("buy_max",     "Buy Max (ISK)",       140),
             ("profit_unit", "Lucro/un (ISK)",      140),
             ("roi",         "ROI %",                80),
+            ("time_h",      "Tempo do job",        110),
+            ("isk_h",       "ISK/h",               120),
             ("mat_cost",    "Mat. Total (ISK)",    150),
             ("runs",        "Runs",                 55),
             ("qty_total",   "Qtd Prod.",             80),
@@ -16706,6 +17044,8 @@ class EVETradeApp(tk.Tk):
             min_roi    = float(self._iscan_roi.get().strip())
             min_profit = float(self._iscan_pmin.get().strip().replace(",", "").replace(".", "").replace(" ", "") or "0")
             max_bps    = max(1, int(self._iscan_max.get().strip()))
+            te_level   = min(20, max(0, int(self._iscan_te.get().strip() or "0")))
+            time_bonus = max(0.0, float(self._iscan_tbonus.get().strip() or "0")) / 100.0
             region_name= self._iscan_reg.get()
             region_id  = REGIONS.get(region_name, 10000002)
         except ValueError as e:
@@ -16731,7 +17071,8 @@ class EVETradeApp(tk.Tk):
             target=self._worker_ind_scan,
             args=(me_level, runs, fac_tax, cost_idx,
                   min_roi, min_profit, max_bps,
-                  region_id, region_name, filter_cat),
+                  region_id, region_name, filter_cat,
+                  te_level, time_bonus),
             daemon=True).start()
 
     def _stop_ind_scan(self):
@@ -16742,7 +17083,8 @@ class EVETradeApp(tk.Tk):
 
     def _worker_ind_scan(self, me_level, runs, fac_tax, cost_idx,
                           min_roi, min_profit, max_bps,
-                          region_id, region_name, filter_cat):
+                          region_id, region_name, filter_cat,
+                          te_level=0, time_bonus=0.0):
         """
         Thread de varredura de blueprints.
 
@@ -16755,7 +17097,9 @@ class EVETradeApp(tk.Tk):
               — itens sem categoria registrada no cache são incluídos por padrão
            e. fetch_live_price           → buy_max do produto
            f. calculate_industry_cost    → custo total + custo/un
-           g. Filtra por ROI e lucro mínimo
+           g. production_time_seconds    → duração do job (SDE × runs × TE × bônus)
+           h. isk_per_hour               → lucro do job ÷ duração
+           i. Filtra por ROI e lucro mínimo
         3. Atualiza a tabela progressivamente a cada resultado válido encontrado
         """
         try:
@@ -16812,6 +17156,14 @@ class EVETradeApp(tk.Tk):
                 text=f"Varrendo {n} blueprints{cl} na regiao {region_name}...",
                 fg=COLORS["yellow"]))
 
+            # ── 1b. Tempo de produção — sincroniza o SDE uma vez por TTL ───────
+            if not _sde_tempo_is_fresh():
+                self.after(0, lambda: self._iscan_status.config(
+                    text="Baixando tempos de produção do SDE...",
+                    fg=COLORS["yellow"]))
+                _sde_try_download_tempo()
+            time_map = _sde_times_map()
+
             # ── 2. Preços ajustados (EIV) — uma requisição para toda a sessão
             try:
                 adjusted_prices = fetch_adjusted_prices()
@@ -16823,10 +17175,11 @@ class EVETradeApp(tk.Tk):
             n_ok   = 0
             n_skip = 0
             n_err  = 0
+            n_sem_tempo = 0
             lock   = threading.Lock()
 
             def _process_one(item):
-                nonlocal n_done, n_ok, n_skip, n_err
+                nonlocal n_done, n_ok, n_skip, n_err, n_sem_tempo
                 if not self._iscan_running:
                     return
 
@@ -16910,6 +17263,18 @@ class EVETradeApp(tk.Tk):
                             n_skip += 1; n_done += 1
                         return
 
+                    # 3g2. Tempo de produção e ISK/h
+                    #   base = activities.manufacturing.time do SDE (1 run, TE0)
+                    #   lucro = lucro/un × unidades produzidas no job inteiro
+                    base_time    = time_map.get(bp_tid, 0)
+                    time_sec     = production_time_seconds(base_time, runs,
+                                                           te_level, time_bonus)
+                    profit_total = profit_unit * result["product_qty_total"]
+                    isk_h        = isk_per_hour(profit_total, time_sec)
+                    if base_time <= 0:
+                        with lock:
+                            n_sem_tempo += 1
+
                     # 3h. Nome do produto
                     _ensure_names([prod_tid], self._item_cache)
                     prod_name = self._item_cache.get(prod_tid, {}).get("name", str(prod_tid))
@@ -16922,6 +17287,10 @@ class EVETradeApp(tk.Tk):
                         "buy_max":     buy_max,
                         "profit_unit": profit_unit,
                         "roi":         roi,
+                        "time_sec":    time_sec,
+                        "time_h":      round(time_sec / 3600.0, 3),
+                        "profit_total": round(profit_total, 2),
+                        "isk_h":       round(isk_h, 2),
                         "mat_cost":    result["total_mat_cost"],
                         "total_cost":  result["total_cost"],
                         "runs":        runs,
@@ -16947,16 +17316,17 @@ class EVETradeApp(tk.Tk):
                 list(pool.map(_process_one, all_bps))
 
             # ── 4. Finaliza ────────────────────────────────────────────────────
-            def _done(ok=n_ok, skip=n_skip, err=n_err, t=total):
+            def _done(ok=n_ok, skip=n_skip, err=n_err, t=total, st=n_sem_tempo):
                 if ok == 0:
                     msg = (f"Nenhum item lucrativo em {t} blueprints "
                            f"({skip} sem produto/preco, {err} erros). "
                            "Tente reduzir ROI min ou Lucro min.")
                     self._iscan_status.config(text=msg, fg=COLORS["red"])
                 else:
+                    sem_tempo = f" | {st} sem tempo de producao" if st else ""
                     self._iscan_status.config(
                         text=(f"OK {ok} lucrativos | {t} varridos | "
-                              f"{skip} sem dados | {err} erros"),
+                              f"{skip} sem dados | {err} erros{sem_tempo}"),
                         fg=COLORS["green"])
                     self._iscan_update_stats()
                 self._iscan_spin.stop()
@@ -16999,12 +17369,15 @@ class EVETradeApp(tk.Tk):
         except Exception:
             pass
 
+        tem_tempo = r.get("time_sec", 0) > 0
         self._iscan_tree.insert("", "end", iid=iid, tags=tag, values=(
             r["product"],
             self._fmt(r["cost_unit"],   "isk"),
             self._fmt(r["buy_max"],     "isk"),
             self._fmt(r["profit_unit"], "isk"),
             f"{roi:.1f}%",
+            self._fmt_duracao(r.get("time_sec", 0)),
+            self._fmt(r.get("isk_h", 0), "isk") if tem_tempo else "—",
             self._fmt(r["mat_cost"],    "isk"),
             r["runs"],
             self._fmt(r["qty_total"],   "int"),
@@ -17024,18 +17397,24 @@ class EVETradeApp(tk.Tk):
         best   = max(self._iscan_results, key=lambda r: r["roi"])
         avg_roi= sum(r["roi"] for r in self._iscan_results) / len(self._iscan_results)
         total_p= sum(r["profit_unit"] * r["qty_total"] for r in self._iscan_results)
+        com_tempo = [r for r in self._iscan_results if r.get("time_sec", 0) > 0]
+        best_h = max(com_tempo, key=lambda r: r["isk_h"]) if com_tempo else None
+        linha_h = (f"  |  Melhor ISK/h: {best_h['isk_h']:,.0f} "
+                   f"({best_h['product']} em {self._fmt_duracao(best_h['time_sec'])})"
+                   if best_h else "  |  ISK/h: sem tempo de produção no SDE")
         self._iscan_stats_lbl.config(
             text=(f"  {len(self._iscan_results)} itens lucrativos  |  "
                   f"Melhor ROI: {best['roi']:.1f}% ({best['product']})  |  "
                   f"ROI médio: {avg_roi:.1f}%  |  "
-                  f"Lucro potencial total: {total_p:,.0f} ISK"),
+                  f"Lucro potencial total: {total_p:,.0f} ISK"
+                  f"{linha_h}"),
             fg=COLORS["green"])
 
     # ── Ordenação ─────────────────────────────────────────────────────────────
 
     def _sort_ind_scan(self, col):
         num_cols = {"cost_unit", "buy_max", "profit_unit", "roi",
-                    "mat_cost", "runs", "qty_total"}
+                    "time_h", "isk_h", "mat_cost", "runs", "qty_total"}
         rev = not self._iscan_sort_state.get(col, False)
         self._iscan_sort_state = {col: rev}
         self._iscan_results.sort(
@@ -17076,9 +17455,48 @@ class EVETradeApp(tk.Tk):
         if not self._iscan_results:
             messagebox.showinfo("IND. SCANNER", "Nenhum resultado para exportar.")
             return
-        headers = [(k, v) for k, v in self._IND_SCAN_COLS.items()] + [("region", "Região")]
+        headers = ([(k, v) for k, v in self._IND_SCAN_COLS.items()]
+                   + [("time_sec", "Tempo do job (s)"),
+                      ("profit_total", "Lucro do job (ISK)"),
+                      ("region", "Região")])
         self._export_table("IND. SCANNER", headers, self._iscan_results, "ind_scanner")
 
+def _atualizar_antes_de_abrir():
+    """Instala commit novo do GitHub antes de montar a janela.
+
+    Tem de rodar ANTES do Tk: o pull troca arquivos já importados, então o
+    processo se substitui com os.execv e a UI nasce com o código novo.
+    EVETRADE_SEM_UPDATE=1 desliga (testes, execução headless).
+    EVETRADE_REINICIADO=1 marca o processo que já reiniciou — sem isso um pull
+    em que o HEAD não muda entraria em laço.
+    """
+    if os.environ.get("EVETRADE_SEM_UPDATE") == "1" or os.environ.get("EVETRADE_REINICIADO") == "1":
+        return
+    try:
+        from evetrade.updater import checar_e_atualizar, instalar_requisitos
+        r = checar_e_atualizar()
+    except Exception as exc:                      # noqa: BLE001 — nunca impedir a abertura
+        print("EveTrade: verificação de versão falhou — %s" % exc, file=sys.stderr)
+        return
+    if not r.get("atualizado"):
+        if r.get("motivo"):
+            print("EveTrade: não atualizei — %s" % r["motivo"], file=sys.stderr)
+        return
+    print(f"EveTrade: atualizado {r['de']} → {r['para']} ({r['commits']} commit(s), "
+          f"branch {r['branch']})", flush=True)
+    if r.get("precisa_pip"):
+        dep = instalar_requisitos()
+        if not dep["ok"]:
+            print("EveTrade: requirements.txt mudou e o pip falhou (%s) — abrindo a versão "
+                  "anterior. Rode: %s -m pip install -r requirements.txt"
+                  % (dep["motivo"], sys.executable), file=sys.stderr)
+            return
+        print("EveTrade: dependências instaladas", flush=True)
+    os.environ["EVETRADE_REINICIADO"] = "1"
+    os.execv(sys.executable, [sys.executable] + sys.argv)
+
+
 if __name__ == "__main__":
+    _atualizar_antes_de_abrir()
     app = EVETradeApp()
     app.mainloop()
