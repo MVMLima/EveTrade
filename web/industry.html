@@ -101,6 +101,27 @@ tbody tr:hover{background:#18202b}
     <div class="sub" id="avisoLote" style="margin-top:8px"></div>
   </div>
 
+  <div class="card">
+    <div class="row" style="align-items:center;justify-content:space-between">
+      <div class="produto" id="estoqueInfo">hangar: ainda não lido (clique em LER HANGAR)</div>
+      <div class="row" style="gap:8px">
+        <button id="btnStEstoque" class="ghost">STATEMENT DO ESTOQUE</button>
+        <button id="btnLerEstoque" class="ghost">LER HANGAR (ESI)</button>
+      </div>
+    </div>
+    <div class="rolagem" id="tabelaEstoque" style="display:none">
+      <table>
+        <thead><tr>
+          <th>Produto</th><th>Categoria</th><th>Qtd</th><th>Jita</th><th>Fábrica</th>
+          <th>Fora</th><th>ME</th><th>Custo/un</th><th>Piso/un</th><th>Sell</th>
+          <th>Buy</th><th>Lucro/un</th><th>Valor</th>
+        </tr></thead>
+        <tbody id="estoqueItens"></tbody>
+      </table>
+    </div>
+    <div class="sub" id="avisoEstoque" style="margin-top:8px"></div>
+  </div>
+
   <div class="card" id="cardStatement" style="display:none">
     <div class="row" style="align-items:flex-end;justify-content:space-between">
       <label>Formato
@@ -382,7 +403,9 @@ const CHAVE_CHAR = "eve_ind_char";
 const CHAVE_PARAMS = "eve_ind_params";
 let personagemAtivo = null;
 let loteEstado = null;
+let estoqueEstado = null;
 let timerLote = null;
+let timerEstoque = null;
 
 function camposLista() {
   return {
@@ -448,6 +471,11 @@ async function carregarPersonagens() {
       personagemAtivo = Number(b.dataset.id);
       try { localStorage.setItem(CHAVE_CHAR, String(personagemAtivo)); } catch (e) {}
       marcarChip();
+      limparEstoque();     // estoque de outro personagem não vale para este
+      if (statementAberto() && origemStatement === "estoque") {
+        origemStatement = "lote";
+        gerarStatement();
+      }
       carregarLote();
     }));
     marcarChip();
@@ -532,27 +560,38 @@ function renderLote(d) {
 }
 
 /* ── sell statement em lote (multibuy / preços / CSV) ────────────────────
-   A lista de venda sai das linhas do lote com a qtd editável na tabela.
-   Preço da linha pode ser o piso (custo + margem), o menor sell order ou o
-   maior buy order — o multibuy do EVE aceita "nome<TAB>qtd" por linha.      */
+   A lista de venda sai das linhas da tabela ativa — produção dos BPO/BPC ou
+   estoque do hangar — com a qtd editável em cada linha. Preço da linha pode
+   ser o piso (custo + margem), o menor sell order ou o maior buy order; o
+   multibuy do EVE aceita "nome<TAB>qtd" por linha.                          */
+let origemStatement = "lote";
+
 function statementAberto() { return $("cardStatement").style.display !== "none"; }
+
+function fonteStatement() {
+  return origemStatement === "estoque"
+    ? {itens: estoqueEstado?.itens || [], tabela: "#estoqueItens", rotulo: "estoque no hangar"}
+    : {itens: loteEstado?.itens || [], tabela: "#loteItens", rotulo: "produção do lote"};
+}
 
 function montarStatement(fmt) {
   const modo = $("precoStatement").value;
   const soAcima = $("soAcima").checked;
+  const {itens, tabela, rotulo} = fonteStatement();
   const qtds = {};
-  document.querySelectorAll("input.qtdsel").forEach(inp => { qtds[inp.dataset.idx] = Number(inp.value) || 0; });
+  document.querySelectorAll(tabela + " input.qtdsel").forEach(inp => { qtds[inp.dataset.idx] = Number(inp.value) || 0; });
   const linhas = [];
-  let somaQtd = 0, somaValor = 0, cortadas = 0;
-  (loteEstado?.itens || []).forEach((i, idx) => {
+  let somaQtd = 0, somaValor = 0, cortadas = 0, semPiso = 0;
+  itens.forEach((i, idx) => {
     if (!i.prod_name) return;
     if (soAcima && i.abaixo_piso) { cortadas++; return; }
     const qtd = qtds[idx] || 0;
     if (qtd <= 0) return;
     const preco = modo === "venda" ? i.venda : modo === "compra" ? i.compra : i.piso_un;
+    if (!preco) { semPiso++; return; }   // sem receita de blueprint (piso) ou sem ordem no book
     linhas.push({i, qtd, preco});
     somaQtd += qtd;
-    somaValor += qtd * (preco || 0);
+    somaValor += qtd * preco;
   });
   const num = n => Number(n || 0).toFixed(2).replace(".", ",");
   let texto;
@@ -563,22 +602,24 @@ function montarStatement(fmt) {
       ).join("\n");
   } else if (fmt === "precos") {
     texto = linhas.map(({i, qtd, preco}) =>
-      `${i.prod_name}\t${qtd}\t${Math.round(preco || 0)}`).join("\n");
+      `${i.prod_name}\t${qtd}\t${Math.round(preco)}`).join("\n");
   } else {
     texto = linhas.map(({i, qtd}) => `${i.prod_name}\t${qtd}`).join("\n");
   }
-  return {texto, n: linhas.length, somaQtd, somaValor, cortadas, modo};
+  return {texto, n: linhas.length, somaQtd, somaValor, cortadas, semPiso, modo, rotulo};
 }
 
 function gerarStatement() {
-  if (!loteEstado) return;
+  if (!loteEstado && !estoqueEstado) return;
   const r = montarStatement($("fmtStatement").value);
   $("statement").value = r.texto;
-  const rotulo = r.modo === "venda" ? "menor sell order"
+  const rotuloPreco = r.modo === "venda" ? "menor sell order"
     : r.modo === "compra" ? "maior buy order" : "piso (custo + margem)";
   $("statementInfo").textContent =
-    `${r.n} itens · ${brl(r.somaQtd)} unidades · ${isk(r.somaValor)} a ${rotulo}` +
-    (r.cortadas ? ` · ${r.cortadas} linha(s) fora por estarem abaixo do piso` : "") +
+    `fonte: ${r.rotulo} · ${r.n} itens · ${brl(r.somaQtd)} unidades · ` +
+    `${isk(r.somaValor)} a ${rotuloPreco}` +
+    (r.cortadas ? ` · ${r.cortadas} fora por estarem abaixo do piso` : "") +
+    (r.semPiso ? ` · ${r.semPiso} sem ${r.modo === "piso" ? "piso (sem receita de blueprint)" : "preço no book"}` : "") +
     (r.n ? "" : " · nada a listar com esses filtros");
 }
 
@@ -597,7 +638,8 @@ async function copiarStatement() {
 function baixarCsv() {
   const r = montarStatement("csv");
   if (!r.n) { $("statementInfo").textContent = "nada a exportar com esses filtros"; return; }
-  const nome = `statement_${(loteEstado?.personagem?.nome || "char").replace(/\s+/g, "_")}_` +
+  const char = (origemStatement === "estoque" ? estoqueEstado : loteEstado)?.personagem?.nome || "char";
+  const nome = `statement_${char.replace(/\s+/g, "_")}_` +
                `${new Date().toISOString().slice(0, 10)}.csv`;
   const url = URL.createObjectURL(new Blob([r.texto], {type: "text/csv;charset=utf-8"}));
   const a = document.createElement("a");
@@ -608,19 +650,122 @@ function baixarCsv() {
   $("statementInfo").textContent = `CSV de ${r.n} itens baixado (${nome})`;
 }
 
+/* ── estoque do hangar (assets da ESI) — lido sob demanda ─────────────────
+   Assets custam ~1,7 s por personagem, então a leitura é explícita no botão;
+   os parâmetros de custo (sistema, SCI, taxa, margem) também mudam o piso,
+   por isso a tabela é refeita quando eles mudam e o estoque já foi lido.    */
+function agendarEstoque() {
+  clearTimeout(timerEstoque);
+  timerEstoque = setTimeout(carregarEstoque, 700);
+}
+
+async function carregarEstoque() {
+  if (!personagemAtivo) return;
+  const p = camposLista();
+  const qs = new URLSearchParams({
+    char: personagemAtivo, sistema: p.sistema, sci: p.sci, taxa: p.taxa,
+    bmat: p.bmat, bjob: p.bjob, alpha: p.alpha,
+    taxa_venda: p.taxa_venda, margem: p.margem
+  });
+  $("btnLerEstoque").disabled = true;
+  $("btnStEstoque").disabled = true;
+  $("avisoEstoque").textContent = "lendo assets da ESI e calculando o piso de cada item...";
+  try {
+    const r = await fetch("/api/estoque?" + qs.toString());
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.erro || "falha ao ler o hangar");
+    estoqueEstado = d;
+    renderEstoque(d);
+    $("avisoEstoque").textContent = "";
+  } catch (e) {
+    estoqueEstado = null;
+    $("avisoEstoque").textContent = "erro: " + e.message;
+    $("estoqueInfo").textContent = "hangar: falhou a leitura";
+  } finally {
+    $("btnLerEstoque").disabled = false;
+    $("btnStEstoque").disabled = false;
+  }
+}
+
+function renderEstoque(d) {
+  const r = d.resumo;
+  $("estoqueInfo").textContent =
+    `${d.personagem.nome} · ${brl(r.tipos)} tipos · ${brl(r.unidades)} unidades ` +
+    `(Jita ${brl(r.jita)} · fábrica ${brl(r.fabrica)} · fora ${brl(r.fora)}) · ` +
+    `${brl(r.sem_receita)} sem receita de blueprint · ` +
+    `${brl(r.naves_montadas)} naves montadas ignoradas · ${d.gerado}`;
+  $("estoqueItens").innerHTML = d.itens.map((i, idx) => {
+    const cls = (i.lucro_un ?? 0) >= 0 ? "pos" : "neg";
+    const lucro = i.lucro_un === null ? "—" : brl(i.lucro_un);
+    const pisoCls = i.abaixo_piso ? "piso baixo" : "piso";
+    return `<tr data-tid="${i.prod_tid}" data-idx="${idx}">
+      <td class="bp">${i.prod_name}</td>
+      <td class="sub">${i.categoria}</td>
+      <td><input class="qtdsel" type="number" min="0" step="1" data-idx="${idx}" value="${i.qtd}"></td>
+      <td>${brl(i.qtd_jita)}</td>
+      <td>${brl(i.qtd_fabrica)}</td>
+      <td>${brl(i.qtd_fora)}</td>
+      <td>${i.me === null ? "—" : i.me}</td>
+      <td>${i.custo_un === null ? "—" : brl(i.custo_un)}</td>
+      <td class="${pisoCls}" title="${i.me_origem}">${i.piso_un ? brl(i.piso_un) : "—"}</td>
+      <td>${brl(i.venda)}</td>
+      <td>${brl(i.compra)}</td>
+      <td class="${cls}">${lucro}</td>
+      <td class="sub">${brl(i.valor)}</td>
+    </tr>`;
+  }).join("");
+  $("tabelaEstoque").style.display = d.itens.length ? "block" : "none";
+  $("estoqueItens").querySelectorAll("tr").forEach(tr => tr.addEventListener("click", ev => {
+    if (ev.target.tagName === "INPUT") return;
+    $("tid").value = tr.dataset.tid;
+    carregarBlueprint(true);
+    $("cardManual").scrollIntoView({behavior: "smooth", block: "start"});
+  }));
+  $("estoqueItens").querySelectorAll("input.qtdsel").forEach(inp =>
+    inp.addEventListener("input", () => { if (statementAberto() && origemStatement === "estoque") gerarStatement(); }));
+  if (statementAberto() && origemStatement === "estoque") gerarStatement();
+}
+
+function limparEstoque() {
+  estoqueEstado = null;
+  $("tabelaEstoque").style.display = "none";
+  $("estoqueItens").innerHTML = "";
+  $("avisoEstoque").textContent = "";
+  $("estoqueInfo").textContent = "hangar: ainda não lido (clique em LER HANGAR)";
+}
+
 $("btnLote").addEventListener("click", carregarLote);
 ["taxa", "bmat", "bjob", "taxavenda", "margem", "runsbpo", "sci"].forEach(id =>
-  $(id).addEventListener("input", () => { salvarParams(); agendarLote(); }));
-$("sistema").addEventListener("change", salvarParams);
+  $(id).addEventListener("input", () => {
+    salvarParams();
+    agendarLote();
+    if (estoqueEstado) agendarEstoque();   // o piso do estoque depende dos mesmos parâmetros
+  }));
+$("sistema").addEventListener("change", () => {
+  salvarParams();
+  if (estoqueEstado) agendarEstoque();
+});
 $("alpha").addEventListener("change", salvarParams);
 
 $("btnStatement").addEventListener("click", () => {
-  const abrir = !statementAberto();
-  $("cardStatement").style.display = abrir ? "block" : "none";
-  if (abrir) {
+  const jaAbertoAqui = statementAberto() && origemStatement === "lote";
+  origemStatement = "lote";
+  $("cardStatement").style.display = jaAbertoAqui ? "none" : "block";
+  if (!jaAbertoAqui) {
     gerarStatement();
     $("cardStatement").scrollIntoView({behavior: "smooth", block: "start"});
   }
+});
+
+$("btnLerEstoque").addEventListener("click", carregarEstoque);
+
+$("btnStEstoque").addEventListener("click", async () => {
+  if (!estoqueEstado) await carregarEstoque();
+  if (!estoqueEstado) return;              // o erro já apareceu em avisoEstoque
+  origemStatement = "estoque";
+  $("cardStatement").style.display = "block";
+  gerarStatement();
+  $("cardStatement").scrollIntoView({behavior: "smooth", block: "start"});
 });
 ["fmtStatement", "precoStatement"].forEach(id =>
   $(id).addEventListener("change", gerarStatement));
