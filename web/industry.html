@@ -49,6 +49,27 @@ tbody tr:hover{background:#18202b}
 #status{color:var(--sub);font-size:12px;min-height:18px}
 #erro{color:var(--red);font-size:13px;min-height:0}
 .produto{color:var(--accent);font-size:13px}
+.chips{display:flex;gap:8px;flex-wrap:wrap}
+.chip{background:transparent;color:var(--text);border:1px solid var(--border);
+      border-radius:20px;padding:6px 14px;font:inherit;font-size:13px;cursor:pointer;
+      font-weight:400;display:flex;gap:7px;align-items:center}
+.chip.ativo{background:var(--accent);color:#000;border-color:var(--accent);font-weight:700}
+.chip.ativo .n{color:#000;opacity:.65}
+.chip .n{color:var(--sub);font-size:11px}
+.rolagem{overflow-x:auto;-webkit-overflow-scrolling:touch}
+#tabelaLote table{min-width:820px}
+#tabelaLote tbody tr{cursor:pointer}
+#tabelaLote td.bp{color:var(--accent)}
+.tag{font-size:10px;padding:1px 5px;border-radius:4px;border:1px solid var(--border);color:var(--sub)}
+.tag.bpc{border-color:#3c4a5f;color:#9fb3ca}
+.copias{color:var(--sub);font-size:11px}
+#tabelaLote table{min-width:980px}
+.piso{font-variant-numeric:tabular-nums}
+.piso.baixo{color:var(--red)}
+.qtdsel{width:80px;padding:3px 5px;font-size:12px;text-align:right}
+#statement{width:100%;min-height:240px;background:#0e131b;color:var(--text);
+      border:1px solid var(--border);border-radius:6px;padding:10px;margin-top:10px;
+      font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;resize:vertical;white-space:pre}
 </style>
 </head>
 <body>
@@ -59,6 +80,53 @@ tbody tr:hover{background:#18202b}
 
 <main>
   <div class="card">
+    <div class="row" style="align-items:center;justify-content:space-between">
+      <div class="chips" id="personagens"><span class="sub">carregando personagens...</span></div>
+      <div class="row" style="gap:8px">
+        <button id="btnStatement" class="ghost">STATEMENT DE VENDA</button>
+        <button id="btnLote" class="ghost">RECALCULAR</button>
+      </div>
+    </div>
+    <div class="produto" id="loteInfo" style="margin-top:10px"></div>
+    <div class="rolagem" id="tabelaLote" style="display:none">
+      <table>
+        <thead><tr>
+          <th>Blueprint</th><th>Produto</th><th>Tipo</th><th>ME</th><th>Runs</th>
+          <th>Qtd</th><th>Custo/un</th><th>Piso/un</th><th>Venda (bid)</th>
+          <th>Lucro/un</th><th>ROI</th><th>Lucro do lote</th><th>Local</th>
+        </tr></thead>
+        <tbody id="loteItens"></tbody>
+      </table>
+    </div>
+    <div class="sub" id="avisoLote" style="margin-top:8px"></div>
+  </div>
+
+  <div class="card" id="cardStatement" style="display:none">
+    <div class="row" style="align-items:flex-end;justify-content:space-between">
+      <label>Formato
+        <select id="fmtStatement">
+          <option value="multibuy">Multibuy (nome + TAB + qtd)</option>
+          <option value="precos">Nome · qtd · preço</option>
+          <option value="csv">CSV (planilha)</option>
+        </select>
+      </label>
+      <label>Preço da linha
+        <select id="precoStatement">
+          <option value="piso">Piso (custo + margem)</option>
+          <option value="venda">Menor sell order</option>
+          <option value="compra">Maior buy order</option>
+        </select>
+      </label>
+      <label class="check"><input id="soAcima" type="checkbox">
+        Só linhas com sell order acima do piso</label>
+      <button id="btnCopiar">COPIAR</button>
+      <button id="btnCsv" class="ghost">BAIXAR CSV</button>
+    </div>
+    <textarea id="statement" readonly spellcheck="false"></textarea>
+    <div class="sub" id="statementInfo" style="margin-top:8px"></div>
+  </div>
+
+  <div class="card" id="cardManual">
     <div class="row">
       <label>Item salvo (favorito / mais usado)
         <select id="tidLista"><option value="">— escolher —</option></select>
@@ -92,7 +160,10 @@ tbody tr:hover{background:#18202b}
       <label>Bônus mat. est. % <input id="bmat" type="number" step="0.1" value="0"></label>
       <label>Bônus job est. % <input id="bjob" type="number" step="0.1" value="0"></label>
       <label>Taxa estrutura % <input id="taxa" type="number" step="0.01" value="0.25"></label>
-      <label class="check"><input id="alpha" type="checkbox" checked> Conta Alpha (+0,25% do EIV)</label>
+      <label class="check"><input id="alpha" type="checkbox"> Conta Alpha (+0,25% do EIV)</label>
+      <label>Runs p/ BPO na lista <input id="runsbpo" type="number" value="1" min="1"></label>
+      <label>Taxa de venda % na lista <input id="taxavenda" type="number" step="0.01" value="3.4"></label>
+      <label>Margem mín. % no piso <input id="margem" type="number" step="0.1" value="0"></label>
       <button id="btnCalcular">CALCULAR</button>
     </div>
   </div>
@@ -148,7 +219,7 @@ async function carregarMeta() {
   $("regiao").value = 10000002;
   $("sistema").innerHTML = d.systems
     .map(x => `<option value="${x.id}">${x.name}</option>`).join("");
-  $("sistema").value = 30000142;
+  $("sistema").value = 30000135;   // Outuni: a fábrica dele, não Jita
 }
 
 async function carregarUso() {
@@ -306,6 +377,257 @@ function render(d) {
   }
 }
 
+/* ── personagens + BPO/BPC do personagem, calculados na abertura ────────── */
+const CHAVE_CHAR = "eve_ind_char";
+const CHAVE_PARAMS = "eve_ind_params";
+let personagemAtivo = null;
+let loteEstado = null;
+let timerLote = null;
+
+function camposLista() {
+  return {
+    sistema: Number($("sistema").value),
+    sci: $("sci").value,
+    taxa: $("taxa").value,
+    bmat: $("bmat").value,
+    bjob: $("bjob").value,
+    alpha: $("alpha").checked ? 1 : 0,
+    taxa_venda: $("taxavenda").value,
+    margem: $("margem").value,
+    runs_bpo: $("runsbpo").value
+  };
+}
+
+function salvarParams() {
+  try { localStorage.setItem(CHAVE_PARAMS, JSON.stringify(camposLista())); } catch (e) {}
+}
+
+function restaurarParams() {
+  try {
+    const p = JSON.parse(localStorage.getItem(CHAVE_PARAMS) || "null");
+    if (!p) return;
+    if (p.sistema) $("sistema").value = p.sistema;
+    if (p.sci !== undefined) $("sci").value = p.sci;
+    if (p.taxa !== undefined) $("taxa").value = p.taxa;
+    if (p.bmat !== undefined) $("bmat").value = p.bmat;
+    if (p.bjob !== undefined) $("bjob").value = p.bjob;
+    if (p.taxa_venda !== undefined) $("taxavenda").value = p.taxa_venda;
+    if (p.margem !== undefined) $("margem").value = p.margem;
+    if (p.runs_bpo !== undefined) $("runsbpo").value = p.runs_bpo;
+    $("alpha").checked = p.alpha === 1 || p.alpha === true;
+  } catch (e) {}
+}
+
+function agendarLote() {
+  clearTimeout(timerLote);
+  timerLote = setTimeout(carregarLote, 500);
+}
+
+function marcarChip() {
+  $("personagens").querySelectorAll(".chip").forEach(b =>
+    b.classList.toggle("ativo", Number(b.dataset.id) === personagemAtivo));
+}
+
+async function carregarPersonagens() {
+  const alvo = $("personagens");
+  try {
+    const r = await fetch("/api/personagens");
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.erro || "falha ao listar personagens");
+    const lista = d.personagens || [];
+    if (!lista.length) {
+      alvo.innerHTML = '<span class="sub">nenhum token ESI em ~/.hermes/.secrets</span>';
+      return;
+    }
+    const salvo = localStorage.getItem(CHAVE_CHAR);
+    personagemAtivo = lista.some(c => String(c.id) === salvo) ? Number(salvo) : lista[0].id;
+    alvo.innerHTML = lista.map(c =>
+      `<button class="chip" data-id="${c.id}">${c.nome}<span class="n">${c.bps ?? "?"}</span></button>`
+    ).join("");
+    alvo.querySelectorAll(".chip").forEach(b => b.addEventListener("click", () => {
+      personagemAtivo = Number(b.dataset.id);
+      try { localStorage.setItem(CHAVE_CHAR, String(personagemAtivo)); } catch (e) {}
+      marcarChip();
+      carregarLote();
+    }));
+    marcarChip();
+    await carregarLote();
+  } catch (e) {
+    alvo.innerHTML = `<span class="sub">personagens indisponíveis: ${e.message}</span>`;
+  }
+}
+
+async function carregarLote() {
+  if (!personagemAtivo) return;
+  const p = camposLista();
+  const qs = new URLSearchParams({
+    char: personagemAtivo, sistema: p.sistema, sci: p.sci, taxa: p.taxa,
+    bmat: p.bmat, bjob: p.bjob, alpha: p.alpha,
+    taxa_venda: p.taxa_venda, margem: p.margem, runs_bpo: p.runs_bpo
+  });
+  $("btnLote").disabled = true;
+  if (!loteEstado) $("loteInfo").textContent = "lendo BPO/BPC do personagem e calculando...";
+  try {
+    const r = await fetch("/api/lote?" + qs.toString());
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.erro || "falha ao calcular a lista");
+    loteEstado = d;
+    renderLote(d);
+  } catch (e) {
+    $("loteInfo").textContent = "";
+    $("avisoLote").textContent = "erro: " + e.message;
+  } finally {
+    $("btnLote").disabled = false;
+  }
+}
+
+function renderLote(d) {
+  const pr = d.params;
+  const opt = [...$("sistema").options].find(o => Number(o.value) === pr.sistema);
+  const soma = d.itens.reduce((s, i) => s + (i.lucro_lote > 0 ? i.lucro_lote : 0), 0);
+  const somaPiso = d.itens.reduce((s, i) => s + (i.piso_lote || 0), 0);
+  const abaixo = d.itens.filter(i => i.abaixo_piso).length;
+  $("loteInfo").textContent =
+    `${d.personagem.nome} · ${d.itens.length} blueprints · ` +
+    `${opt ? opt.textContent : pr.sistema} (SCI ${pr.sci} %) · ` +
+    `estrutura ${pr.taxa} % · bônus mat ${pr.bmat} % / job ${pr.bjob} % · ` +
+    `venda líquida de ${pr.taxa_venda} % · piso com margem ${pr.margem} % · ` +
+    `piso somado do lote ${isk(somaPiso)}` +
+    (abaixo ? ` · ${abaixo} com sell order abaixo do piso` : "") +
+    ` · lucro somado (só positivos) ${isk(soma)} · ${d.gerado}`;
+  $("loteItens").innerHTML = d.itens.map((i, idx) => {
+    const cls = i.lucro_un >= 0 ? "pos" : "neg";
+    const copias = i.copias > 1 ? ` <span class="copias">×${i.copias}</span>` : "";
+    const roi = i.roi_pct === null ? "—" : i.roi_pct.toFixed(1) + " %";
+    const pisoCls = i.abaixo_piso ? "piso baixo" : "piso";
+    const pisoTitle = i.abaixo_piso ? "sell order atual abaixo do piso" : "piso = custo + margem, líquido de sales tax";
+    return `<tr data-tid="${i.bp_tid}" data-idx="${idx}">
+      <td class="bp">${i.bp_name}${copias}</td>
+      <td class="sub">${i.prod_name}</td>
+      <td><span class="tag ${i.tipo === "BPC" ? "bpc" : ""}">${i.tipo}</span></td>
+      <td>${i.me}</td>
+      <td>${brl(i.runs)}</td>
+      <td><input class="qtdsel" type="number" min="0" step="1" data-idx="${idx}" value="${i.qty_run}"></td>
+      <td>${brl(i.custo_un)}</td>
+      <td class="${pisoCls}" title="${pisoTitle}">${brl(i.piso_un)}</td>
+      <td>${brl(i.compra)}</td>
+      <td class="${cls}">${brl(i.lucro_un)}</td>
+      <td class="${cls}">${roi}</td>
+      <td class="${cls}">${brl(i.lucro_lote)}</td>
+      <td class="sub">${(i.local || "").slice(0, 30)}</td>
+    </tr>`;
+  }).join("");
+  $("tabelaLote").style.display = d.itens.length ? "block" : "none";
+  $("loteItens").querySelectorAll("tr").forEach(tr => tr.addEventListener("click", ev => {
+    if (ev.target.tagName === "INPUT") return;   // editar a qtd não troca o item
+    $("tid").value = tr.dataset.tid;
+    carregarBlueprint(true);
+    $("cardManual").scrollIntoView({behavior: "smooth", block: "start"});
+  }));
+  $("loteItens").querySelectorAll("input.qtdsel").forEach(inp =>
+    inp.addEventListener("input", () => { if (statementAberto()) gerarStatement(); }));
+  $("avisoLote").textContent = (d.avisos || []).length
+    ? "sem cálculo: " + d.avisos.join(" · ") : "";
+  if (statementAberto()) gerarStatement();
+}
+
+/* ── sell statement em lote (multibuy / preços / CSV) ────────────────────
+   A lista de venda sai das linhas do lote com a qtd editável na tabela.
+   Preço da linha pode ser o piso (custo + margem), o menor sell order ou o
+   maior buy order — o multibuy do EVE aceita "nome<TAB>qtd" por linha.      */
+function statementAberto() { return $("cardStatement").style.display !== "none"; }
+
+function montarStatement(fmt) {
+  const modo = $("precoStatement").value;
+  const soAcima = $("soAcima").checked;
+  const qtds = {};
+  document.querySelectorAll("input.qtdsel").forEach(inp => { qtds[inp.dataset.idx] = Number(inp.value) || 0; });
+  const linhas = [];
+  let somaQtd = 0, somaValor = 0, cortadas = 0;
+  (loteEstado?.itens || []).forEach((i, idx) => {
+    if (!i.prod_name) return;
+    if (soAcima && i.abaixo_piso) { cortadas++; return; }
+    const qtd = qtds[idx] || 0;
+    if (qtd <= 0) return;
+    const preco = modo === "venda" ? i.venda : modo === "compra" ? i.compra : i.piso_un;
+    linhas.push({i, qtd, preco});
+    somaQtd += qtd;
+    somaValor += qtd * (preco || 0);
+  });
+  const num = n => Number(n || 0).toFixed(2).replace(".", ",");
+  let texto;
+  if (fmt === "csv") {
+    texto = "produto;type_id;quantidade;custo_unit;piso_unit;preco;total\n" +
+      linhas.map(({i, qtd, preco}) =>
+        [i.prod_name, i.prod_tid, qtd, num(i.custo_un), num(i.piso_un), num(preco), num(qtd * preco)].join(";")
+      ).join("\n");
+  } else if (fmt === "precos") {
+    texto = linhas.map(({i, qtd, preco}) =>
+      `${i.prod_name}\t${qtd}\t${Math.round(preco || 0)}`).join("\n");
+  } else {
+    texto = linhas.map(({i, qtd}) => `${i.prod_name}\t${qtd}`).join("\n");
+  }
+  return {texto, n: linhas.length, somaQtd, somaValor, cortadas, modo};
+}
+
+function gerarStatement() {
+  if (!loteEstado) return;
+  const r = montarStatement($("fmtStatement").value);
+  $("statement").value = r.texto;
+  const rotulo = r.modo === "venda" ? "menor sell order"
+    : r.modo === "compra" ? "maior buy order" : "piso (custo + margem)";
+  $("statementInfo").textContent =
+    `${r.n} itens · ${brl(r.somaQtd)} unidades · ${isk(r.somaValor)} a ${rotulo}` +
+    (r.cortadas ? ` · ${r.cortadas} linha(s) fora por estarem abaixo do piso` : "") +
+    (r.n ? "" : " · nada a listar com esses filtros");
+}
+
+async function copiarStatement() {
+  const txt = $("statement").value;
+  if (!txt) return;
+  try {
+    await navigator.clipboard.writeText(txt);
+    $("statementInfo").textContent = "copiado para a área de transferência";
+  } catch (e) {
+    $("statement").select();
+    $("statementInfo").textContent = "selecione e copie manualmente (Ctrl+C)";
+  }
+}
+
+function baixarCsv() {
+  const r = montarStatement("csv");
+  if (!r.n) { $("statementInfo").textContent = "nada a exportar com esses filtros"; return; }
+  const nome = `statement_${(loteEstado?.personagem?.nome || "char").replace(/\s+/g, "_")}_` +
+               `${new Date().toISOString().slice(0, 10)}.csv`;
+  const url = URL.createObjectURL(new Blob([r.texto], {type: "text/csv;charset=utf-8"}));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = nome;
+  a.click();
+  URL.revokeObjectURL(url);
+  $("statementInfo").textContent = `CSV de ${r.n} itens baixado (${nome})`;
+}
+
+$("btnLote").addEventListener("click", carregarLote);
+["taxa", "bmat", "bjob", "taxavenda", "margem", "runsbpo", "sci"].forEach(id =>
+  $(id).addEventListener("input", () => { salvarParams(); agendarLote(); }));
+$("sistema").addEventListener("change", salvarParams);
+$("alpha").addEventListener("change", salvarParams);
+
+$("btnStatement").addEventListener("click", () => {
+  const abrir = !statementAberto();
+  $("cardStatement").style.display = abrir ? "block" : "none";
+  if (abrir) {
+    gerarStatement();
+    $("cardStatement").scrollIntoView({behavior: "smooth", block: "start"});
+  }
+});
+["fmtStatement", "precoStatement"].forEach(id =>
+  $(id).addEventListener("change", gerarStatement));
+$("soAcima").addEventListener("change", gerarStatement);
+$("btnCopiar").addEventListener("click", copiarStatement);
+$("btnCsv").addEventListener("click", baixarCsv);
+
 $("btnCarregar").addEventListener("click", () => carregarBlueprint(true));
 $("btnCalcular").addEventListener("click", calcular);
 $("btnFav").addEventListener("click", alternarFavorito);
@@ -321,7 +643,12 @@ $("qtd").addEventListener("input", () => { if (estado) sincronizarRuns(); });
 $("qtdrun").addEventListener("change", () => { if (estado) sincronizarRuns(); });
 $("regiao").addEventListener("change", () => { if (estado) carregarBlueprint(false); });
 
-carregarMeta().then(() => { carregarUso(); carregarBlueprint(false); });
+carregarMeta().then(() => {
+  restaurarParams();
+  carregarUso();
+  carregarBlueprint(false);
+  carregarPersonagens();
+});
 </script>
 </body>
 </html>
