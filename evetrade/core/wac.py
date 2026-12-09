@@ -13,6 +13,7 @@ Módulo puro: sem Tkinter e sem rede. O histórico de compras entra por
 from __future__ import annotations
 
 import sqlite3
+import threading
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 
@@ -75,7 +76,10 @@ class WacLedger:
 
     def __init__(self, path: str = ":memory:"):
         self.path = path
-        self.conn = sqlite3.connect(path)
+        # consultado de thread de trabalho na aba WAC: conexão liberada para
+        # outra thread, acesso serializado pelo lock
+        self.conn = sqlite3.connect(path, check_same_thread=False)
+        self._lock = threading.Lock()
         self.conn.row_factory = sqlite3.Row
         self.conn.execute(
             """
@@ -94,6 +98,10 @@ class WacLedger:
 
     def ingest(self, transactions: Iterable[dict]) -> int:
         """Grava as compras novas. Retorna quantas entraram."""
+        with self._lock:
+            return self._ingest_locked(transactions)
+
+    def _ingest_locked(self, transactions: Iterable[dict]) -> int:
         before = self.conn.total_changes
         self.conn.executemany(
             """
@@ -137,7 +145,8 @@ class WacLedger:
             sql += " WHERE date >= ?"
             params = (cutoff,)
         sql += " GROUP BY type_id ORDER BY total_cost DESC"
-        rows = self.conn.execute(sql, params).fetchall()
+        with self._lock:
+            rows = self.conn.execute(sql, params).fetchall()
         return [
             {
                 "type_id": r["type_id"],
@@ -162,11 +171,16 @@ class WacLedger:
         accounting: int = 0,
         min_units: int = 1,
         since_days: int | None = None,
+        classes: dict[int, str] | None = None,
+        only_class: str | None = None,
     ) -> list[dict]:
         """WAC, markup da faixa, preço alvo e margem contra o mercado.
 
         ``best_sell`` mapeia type_id -> menor sell atual no destino; item sem
         preço entra só com o alvo calculado (``market_sell`` None).
+
+        ``classes`` (type_id -> "revenda"/"estoque"/"") anexa a classe em cada
+        linha; ``only_class`` filtra por ela ("" = só os sem classe).
         """
         best_sell = best_sell or {}
         out = []
@@ -194,5 +208,11 @@ class WacLedger:
                     "target_vs_market": (target / market - 1.0) * 100.0 if market else None,
                 }
             )
+        if classes is not None:
+            out = [
+                dict(r, classe=classes.get(r["type_id"], ""))
+                for r in out
+                if only_class is None or classes.get(r["type_id"], "") == only_class
+            ]
         out.sort(key=lambda r: r["total_cost"], reverse=True)
         return out

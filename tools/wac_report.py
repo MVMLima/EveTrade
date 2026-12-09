@@ -27,37 +27,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from evetrade import wallet  # noqa: E402
+from evetrade.core.item_class import FILTRO_TODAS, ItemClassStore  # noqa: E402
 from evetrade.core.wac import WacLedger  # noqa: E402
 
 DEFAULT_TOKENS = Path.home() / ".hermes" / ".secrets" / "eve_esi.json"
 DEFAULT_DB = ROOT / "eve_data" / "wac_ledger.db"
 ESI = "https://esi.evetech.net"
-
-
-def access_token(client_id: str, refresh_token: str) -> str:
-    data = urllib.parse.urlencode(
-        {
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-            "client_id": client_id,
-        }
-    ).encode()
-    req = urllib.request.Request(
-        "https://login.eveonline.com/v2/oauth/token",
-        data=data,
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-    )
-    with urllib.request.urlopen(req) as resp:
-        return json.load(resp)["access_token"]
-
-
-def fetch_transactions(char_id: str, token: str) -> list[dict]:
-    req = urllib.request.Request(
-        f"{ESI}/latest/characters/{char_id}/wallet/transactions/",
-        headers={"Authorization": f"Bearer {token}", "User-Agent": "evetrade-wac"},
-    )
-    with urllib.request.urlopen(req) as resp:
-        return json.load(resp)
 
 
 def item_names(type_ids: list[int]) -> dict[int, str]:
@@ -137,27 +113,32 @@ def main() -> int:
         default=0,
         help="só compras dos últimos N dias (0 = histórico inteiro)",
     )
+    ap.add_argument(
+        "--classe",
+        default=FILTRO_TODAS,
+        help="todas | revenda | estoque | 'sem classe'",
+    )
     args = ap.parse_args()
 
     if not args.tokens.exists():
         print(f"tokens não encontrados: {args.tokens}", file=sys.stderr)
         return 2
 
-    tokens = json.loads(args.tokens.read_text())
     args.db.parent.mkdir(parents=True, exist_ok=True)
     ledger = WacLedger(str(args.db))
+    classes_store = ItemClassStore(str(args.db))
 
-    total_novas = 0
-    for char_id, info in tokens.items():
-        try:
-            tok = access_token(info["client_id"], info["refresh_token"])
-            txs = fetch_transactions(char_id, tok)
-        except Exception as exc:  # rede/token: avisa e segue com os outros
-            print(f"[{info.get('nome', char_id)}] falhou: {exc}", file=sys.stderr)
-            continue
-        novas = ledger.ingest(txs)
-        total_novas += novas
-        print(f"[{info.get('nome', char_id)}] {len(txs)} transações, {novas} compras novas")
+    for r in wallet.sync(ledger, args.tokens):
+        if r["erro"]:
+            print(f"[{r['nome']}] falhou: {r['erro']}", file=sys.stderr)
+        else:
+            print(f"[{r['nome']}] {r['lidas']} transações, {r['novas']} compras novas")
+
+    filtro = args.classe.strip().lower()
+    if filtro in ("", "todas"):
+        only = None
+    else:
+        only = "" if filtro == "sem classe" else filtro
 
     prices, fonte = best_sells(args.region, args.refresh) if args.region else ({}, "")
     linhas = ledger.report(
@@ -166,9 +147,14 @@ def main() -> int:
         accounting=args.accounting,
         min_units=args.min_units,
         since_days=args.since or None,
+        classes=classes_store.classes(),
+        only_class=only,
     )
     if not linhas:
-        print("Ledger vazio: nenhuma compra registrada.")
+        if only is not None:
+            print(f"Nenhum item com classe '{args.classe}' no ledger.")
+        else:
+            print("Ledger vazio: nenhuma compra registrada.")
         return 0
 
     nomes = item_names([ln["type_id"] for ln in linhas])

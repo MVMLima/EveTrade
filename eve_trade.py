@@ -7,6 +7,7 @@ ABAS: 1=Rotas 2=Arbitragem 3=Otimizador 4=Max Margem 5=Escassez
      17=Correlacao 18=Spread Hist. 19=Ciclos 20=Previsao
      21=Market Making 22=Industria 23=Backtesting 24=Heatmap
      25=Station Trader 26=Catalogo 27=Dados&Cache
+     WAC / REVENDA (custo médio ponderado + classe revenda x estoque)
 """
 
 import tkinter as tk
@@ -37,7 +38,14 @@ log = logging.getLogger("EVETrade")
 # Os nomes antigos (com "_") continuam válidos para a UI, eve_analyst,
 # eve_dashboard e scripts externos.
 from evetrade.core import (  # noqa: E402
+    ESTOQUE,
+    FILTRO_TODAS,
+    LABELS,
     MAX_INT32,
+    REVENDA,
+    ItemClassStore,
+    WacLedger,
+    summary,
     MM_MAX_ASK_VS_AVG,
     MM_MIN_BID_VS_AVG,
     MM_MIN_BUY_RATIO,
@@ -55,6 +63,7 @@ from evetrade.core import (  # noqa: E402
     production_time_seconds,
     select_by_volume,
 )
+from evetrade import wallet as _wac_wallet  # noqa: E402
 from evetrade.core import RISK_DAYS as _RISK_DAYS  # noqa: E402
 from evetrade.core import calc_fee_rates as _calc_fee_rates  # noqa: E402
 from evetrade.core import filter_blacklist as _filter_blacklist  # noqa: E402
@@ -6201,6 +6210,7 @@ class EVETradeApp(tk.Tk):
         self._tab_hm     = tk.Frame(nb, bg=COLORS["bg"])   # Alta — Heatmap
         self._tab_catalog= tk.Frame(nb, bg=COLORS["bg"])   # Catalogo de itens
         self._tab_st     = tk.Frame(nb, bg=COLORS["bg"])   # Station Trader
+        self._tab_wac    = tk.Frame(nb, bg=COLORS["bg"])   # WAC / revenda x estoque
         self._tab_dados  = tk.Frame(nb, bg=COLORS["bg"])
         self._tab_ind_scan = tk.Frame(nb, bg=COLORS["bg"])  # Scanner de Industria
 
@@ -6230,6 +6240,7 @@ class EVETradeApp(tk.Tk):
         nb.add(self._tab_hm,     text="  HEATMAP  ")
         nb.add(self._tab_catalog,text="  CATALOGO  ")
         nb.add(self._tab_st,     text="  STATION TRADER  ")
+        nb.add(self._tab_wac,    text="  WAC  ")
         nb.add(self._tab_dados,  text="  DADOS & CACHE  ")
         nb.add(self._tab_ind_scan, text="  IND. SCANNER  ")
 
@@ -6259,6 +6270,7 @@ class EVETradeApp(tk.Tk):
         self._build_tab_hm()
         self._build_tab_catalog()
         self._build_tab_st()
+        self._build_tab_wac()
         self._build_tab_dados()
         self._build_tab_ind_scan()
         self._setup_experimental_gate()
@@ -12273,6 +12285,212 @@ class EVETradeApp(tk.Tk):
         name = self._ind_prod_name.get().strip() or str(tid)
         self._ai_tid.set(str(tid)); self._ai_name_e.set(name)
         self._nb.select(self._tab_ai); self.after(50, self._start_ai)
+
+    # ── WAC / REVENDA ─────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _wac_db_path():
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "eve_data", "wac_ledger.db")
+
+    def _build_tab_wac(self):
+        """Margem por custo médio ponderado, com classificação revenda x estoque."""
+        p = self._tab_wac
+        self._wac_rows_all = []
+        self._wac_rows = []
+        self._wac_best = {}
+        os.makedirs(os.path.dirname(self._wac_db_path()), exist_ok=True)
+        self._wac_ledger = WacLedger(self._wac_db_path())
+        self._wac_classes = ItemClassStore(self._wac_db_path())
+
+        fr = tk.Frame(p, bg=COLORS["panel"],
+                      highlightbackground=COLORS["border"], highlightthickness=1)
+        fr.pack(fill="x", padx=6, pady=(6, 2))
+
+        self._lbl(fr, "Praça (preço de venda):", 0, 0)
+        self._wac_region = self._combo(fr, list(HUB_STATIONS.keys()), 1, 0, width=22)
+
+        self._lbl(fr, "Broker Relations:", 0, 1)
+        self._wac_broker = self._entry(fr, "5", 1, 1, width=5)
+
+        self._lbl(fr, "Accounting:", 0, 2)
+        self._wac_acct = self._entry(fr, "5", 1, 2, width=5)
+
+        self._lbl(fr, "Últimos N dias (0=tudo):", 0, 3)
+        self._wac_since = self._entry(fr, "0", 1, 3, width=6)
+
+        self._lbl(fr, "Classe:", 0, 4)
+        self._wac_classe = self._combo(
+            fr, [FILTRO_TODAS, REVENDA, ESTOQUE, "sem classe"], 1, 4, width=15)
+        self._wac_classe.trace_add("write", lambda *_: self._wac_render())
+
+        tk.Button(fr, text="  CARREGAR  ", command=self._wac_load,
+                  bg=COLORS["accent"], fg="#000",
+                  font=("Courier", 11, "bold"), relief="flat", cursor="hand2"
+                  ).grid(row=1, column=5, padx=6, pady=(0, 6))
+        tk.Button(fr, text=" SINCRONIZAR CARTEIRA ", command=self._wac_sync,
+                  bg=COLORS["border"], fg=COLORS["yellow"],
+                  font=("Courier", 11), relief="flat", cursor="hand2"
+                  ).grid(row=1, column=6, padx=4, pady=(0, 6))
+        tk.Label(fr,
+                 text="WAC = custo médio ponderado de todas as compras  |  alvo = WAC + markup "
+                      "(45% até 10 mi, 32% até 60 mi, 26% acima)",
+                 bg=COLORS["panel"], fg=COLORS["subtext"], font=("Courier", 9)
+                 ).grid(row=0, column=5, columnspan=2, padx=4, sticky="w")
+
+        bar = tk.Frame(p, bg=COLORS["bg"])
+        bar.pack(fill="x", padx=6, pady=(0, 2))
+        for texto, classe, cor in ((" MARCAR REVENDA ", REVENDA, COLORS["green"]),
+                                   (" MARCAR ESTOQUE ", ESTOQUE, COLORS["orange"]),
+                                   (" LIMPAR CLASSE ", "", COLORS["subtext"])):
+            tk.Button(bar, text=texto, command=lambda c=classe: self._wac_mark(c),
+                      bg=COLORS["border"], fg=cor, font=("Courier", 10),
+                      relief="flat", cursor="hand2").pack(side="left", padx=(0, 4))
+        self._wac_sum = tk.Label(bar, text="", fg=COLORS["subtext"], bg=COLORS["bg"],
+                                 font=("Courier", 10))
+        self._wac_sum.pack(side="right")
+
+        self._wac_tree = self._make_tree(p, [
+            ("item",    "Item",        240),
+            ("classe",  "Classe",      110),
+            ("un",      "Un",           80),
+            ("custo",   "Custo total", 130),
+            ("wac",     "WAC",         100),
+            ("markup",  "Markup",       70),
+            ("alvo",    "Alvo",        120),
+            ("mercado", "Mercado",     110),
+            ("margem",  "Margem",       80),
+        ])
+        self._wac_tree.configure(selectmode="extended")
+
+        tk.Label(p, text="Shift/Ctrl = selecionar vários  |  Mercado = menor sell na praça "
+                         "escolhida (CSV local)  |  Margem = o que o preço atual dá sobre o WAC",
+                 fg=COLORS["subtext"], bg=COLORS["bg"], font=("Courier", 10)
+                 ).pack(fill="x", padx=8, pady=(0, 4))
+
+        self.after(300, self._wac_load)
+
+    def _wac_params(self):
+        """(praça, broker, accounting, dias, filtro de classe) a partir da tela."""
+        def _int(var, default=0):
+            try:
+                return int(str(var.get()).strip() or default)
+            except (TypeError, ValueError):
+                return default
+
+        classe = self._wac_classe.get()
+        if classe == "sem classe":
+            classe = ""
+        elif classe == FILTRO_TODAS:
+            classe = None
+        return (self._wac_region.get(), _int(self._wac_broker), _int(self._wac_acct),
+                _int(self._wac_since), classe)
+
+    @staticmethod
+    def _wac_best_sells(region):
+        """Menor sell por tipo na estação principal da praça (CSV local)."""
+        station = HUB_STATIONS.get(region, (None, ""))[0]
+        best = {}
+        for o in load_orders_from_csv(region) or []:
+            if o.get("is_buy_order"):
+                continue
+            if station is not None and o.get("location_id") != station:
+                continue
+            tid = o["type_id"]
+            price = float(o["price"])
+            if tid not in best or price < best[tid]:
+                best[tid] = price
+        return best
+
+    def _wac_load(self):
+        region, broker, acct, since, _ = self._wac_params()
+
+        def _work():
+            best = self._wac_best_sells(region)
+            rows = self._wac_ledger.report(
+                best_sell=best, broker_rel=broker, accounting=acct,
+                since_days=since or None, classes=self._wac_classes.classes())
+            try:
+                faltando = [r["type_id"] for r in rows if r["type_id"] not in self._item_cache]
+                if faltando:
+                    _ensure_names(faltando, self._item_cache)
+            except Exception as _e:
+                log.debug("wac names: %s", _e)
+            self.after(0, lambda: self._wac_fill(rows, best))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _wac_sync(self):
+        def _work():
+            try:
+                res = _wac_wallet.sync(self._wac_ledger)
+                txt = "\n".join(
+                    f"{r['nome']}: {r['lidas']} transações, {r['novas']} compras novas"
+                    + (f"  [erro: {r['erro']}]" if r["erro"] else "")
+                    for r in res)
+            except Exception as exc:
+                txt = f"falhou: {exc}"
+            self.after(0, lambda: (messagebox.showinfo("Sincronizar carteira", txt),
+                                   self._wac_load()))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _wac_mark(self, classe):
+        sel = self._wac_tree.selection()
+        if not sel:
+            messagebox.showinfo("WAC", "Selecione um ou mais itens na tabela.")
+            return
+        ids = {int(iid) for iid in sel}
+        self._wac_classes.set_many(ids, classe)
+        for r in self._wac_rows_all:
+            if r["type_id"] in ids:
+                r["classe"] = classe
+        self._wac_render()
+
+    def _wac_fill(self, rows, best):
+        self._wac_rows_all = rows
+        self._wac_best = best
+        self._wac_render()
+
+    def _wac_render(self):
+        if not hasattr(self, "_wac_tree"):
+            return
+        somente = self._wac_params()[4]
+        rows = (self._wac_rows_all if somente is None
+                else [r for r in self._wac_rows_all if r["classe"] == somente])
+        self._wac_rows = rows
+        tree = self._wac_tree
+        for iid in tree.get_children():
+            tree.delete(iid)
+        for i, r in enumerate(rows):
+            nome = self._item_cache.get(r["type_id"], {}).get("name") or str(r["type_id"])
+            margem = f"{r['net_margin']:+.1f}%" if r.get("net_margin") is not None else "—"
+            tags = ("even" if i % 2 == 0 else "odd",)
+            if r["classe"] == REVENDA:
+                tags = tags + ("revenda",)
+            elif r["classe"] == ESTOQUE:
+                tags = tags + ("estoque",)
+            tree.insert("", "end", iid=str(r["type_id"]), tags=tags, values=(
+                nome,
+                LABELS.get(r["classe"], "?"),
+                self._fmt(r["qty"], "int"),
+                self._fmt(r["total_cost"]),
+                self._fmt(r["wac"]),
+                f"{r['markup_pct']:.0f}%",
+                self._fmt(r["target_price"]),
+                self._fmt(r["market_sell"]) if r.get("market_sell") else "—",
+                margem,
+            ))
+        tree.tag_configure("revenda", foreground=COLORS["green"])
+        tree.tag_configure("estoque", foreground=COLORS["orange"])
+
+        resumo = summary(rows)
+        rc = resumo["por_classe"]
+        self._wac_sum.config(text=(
+            f"{len(rows)} itens  |  revenda {rc[REVENDA]['itens']} "
+            f"(custo hist. {self._fmt(rc[REVENDA]['capital'])})  |  estoque "
+            f"{rc[ESTOQUE]['itens']} (custo hist. {self._fmt(rc[ESTOQUE]['capital'])})  |  "
+            f"sem classe {resumo['sem_classe']['itens']}"))
 
     def _build_tab_catalog(self):
         p = self._tab_catalog
