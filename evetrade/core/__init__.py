@@ -20,13 +20,23 @@ from .routes import (
     match_orders_granular,
 )
 from .viability import mineral_opportunity, plan_lot
+from .wac import (
+    DEFAULT_MARKUP_BANDS,
+    WacLedger,
+    markup_pct,
+    merge_cost,
+    net_margin_pct,
+    target_price,
+)
 
 __all__ = [
+    "DEFAULT_MARKUP_BANDS",
     "MAX_INT32",
     "MM_MAX_ASK_VS_AVG",
     "MM_MIN_BID_VS_AVG",
     "MM_MIN_BUY_RATIO",
     "RISK_DAYS",
+    "WacLedger",
     "allocate_budget",
     "arbitrage_opportunities",
     "build_order_index",
@@ -39,10 +49,14 @@ __all__ = [
     "history_stats",
     "isk_per_hour",
     "margin_candidates",
+    "markup_pct",
     "match_orders_granular",
+    "merge_cost",
     "mineral_opportunity",
+    "net_margin_pct",
     "order_min_volume",
     "plan_lot",
     "production_time_seconds",
     "select_by_volume",
+    "target_price",
 ]
