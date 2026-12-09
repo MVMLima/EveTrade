@@ -21,6 +21,7 @@ import json
 import sys
 import urllib.parse
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,20 +77,41 @@ def item_names(type_ids: list[int]) -> dict[int, str]:
     return nomes
 
 
-def best_sells(region_name: str) -> dict[int, float]:
-    """Menor sell por tipo na região, via CSV local do app."""
-    import eve_market as em  # import tardio: puxa eve_trade (Tkinter) e rede
+def best_sells(region_name: str, refresh: bool = False) -> tuple[dict[int, float], str]:
+    """Menor sell por tipo na praça principal, via CSV local do app.
 
+    Filtra por estação: ordem de outra estação ou de citadel devolve spread que
+    não existe onde o personagem atraca (fantasia clássica do CSV da região).
+    """
+    import eve_market as em  # import tardio: puxa eve_trade (Tkinter) e rede
+    import eve_trade as et
+
+    if refresh:
+        et.download_region_orders(et.REGIONS[region_name], region_name)
     orders = em.load_orders(region_name)
+    station_id, rotulo = et.HUB_STATIONS.get(region_name, (None, "região inteira"))
     out: dict[int, float] = {}
     for o in orders:
         if o.get("is_buy_order"):
+            continue
+        loc = o.get("location_id")
+        if station_id is not None and loc != station_id:
+            continue
+        if station_id is None and loc and loc >= 10**12:  # estrutura privada
             continue
         tid = o["type_id"]
         price = float(o["price"])
         if tid not in out or price < out[tid]:
             out[tid] = price
-    return out
+
+    csv_path = ROOT / "eve_data" / f"market_orders_{region_name.replace(' ', '_')}.csv"
+    if csv_path.exists():
+        mtime = datetime.fromtimestamp(csv_path.stat().st_mtime)
+        idade = (datetime.now() - mtime).days
+        fonte = f"{rotulo}, CSV de {mtime:%d/%m} ({idade}d)"
+    else:
+        fonte = rotulo
+    return out, fonte
 
 
 def fmt_isk(v: float) -> str:
@@ -104,6 +126,7 @@ def main() -> int:
     ap.add_argument("--tokens", type=Path, default=DEFAULT_TOKENS)
     ap.add_argument("--db", type=Path, default=DEFAULT_DB)
     ap.add_argument("--region", default="", help="região p/ comparar com o menor sell atual")
+    ap.add_argument("--refresh", action="store_true", help="rebaixa as ordens da região antes")
     ap.add_argument("--broker", type=int, default=0, help="Broker Relations (0-5)")
     ap.add_argument("--accounting", type=int, default=0, help="Accounting (0-5)")
     ap.add_argument("--top", type=int, default=30)
@@ -136,7 +159,7 @@ def main() -> int:
         total_novas += novas
         print(f"[{info.get('nome', char_id)}] {len(txs)} transações, {novas} compras novas")
 
-    prices = best_sells(args.region) if args.region else {}
+    prices, fonte = best_sells(args.region, args.refresh) if args.region else ({}, "")
     linhas = ledger.report(
         best_sell=prices,
         broker_rel=args.broker,
@@ -157,7 +180,7 @@ def main() -> int:
     janela = f"últimos {args.since} dias" if args.since else "histórico inteiro"
     print(
         f"Top {min(args.top, len(linhas))} por capital"
-        f" (região: {args.region or 'sem preço'} | {janela})"
+        f" ({fonte or 'sem preço'} | {janela})"
     )
     print(cab)
     print("-" * len(cab))
