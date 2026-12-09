@@ -18,7 +18,13 @@ ESI = "https://esi.evetech.net"
 DEFAULT_TOKENS = Path(os.environ.get("EVE_TOKENS", Path.home() / ".hermes/.secrets/eve_esi.json"))
 
 
-def access_token(client_id: str, refresh_token: str) -> str:
+def renovar(client_id: str, refresh_token: str) -> dict:
+    """Renova o access token e devolve a resposta inteira do SSO.
+
+    A resposta pode trazer um ``refresh_token`` novo. Quem chama tem de
+    persistir: o token antigo deixa de valer e a cadeia quebra para os
+    crons e para a outra máquina.
+    """
     data = urllib.parse.urlencode(
         {
             "grant_type": "refresh_token",
@@ -32,7 +38,24 @@ def access_token(client_id: str, refresh_token: str) -> str:
         headers={"Content-Type": "application/x-www-form-urlencoded"},
     )
     with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.load(resp)["access_token"]
+        return json.load(resp)
+
+
+def access_token(client_id: str, refresh_token: str) -> str:
+    return renovar(client_id, refresh_token)["access_token"]
+
+
+def _gravar_refresh(path: Path, char_id: str, novo: str) -> None:
+    """Troca só o refresh_token do personagem, preservando o resto do arquivo."""
+    store = json.loads(path.read_text(encoding="utf-8"))
+    if store.get(char_id, {}).get("refresh_token") == novo:
+        return
+    store[char_id]["refresh_token"] = novo
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(store, f, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
 
 
 def fetch_transactions(char_id: str, token: str) -> list[dict]:
@@ -61,8 +84,15 @@ def sync(ledger: WacLedger, tokens_path: Path | str = DEFAULT_TOKENS) -> list[di
             "erro": "",
         }
         try:
-            tok = access_token(info["client_id"], info["refresh_token"])
-            txs = fetch_transactions(char_id, tok)
+            tok = renovar(info["client_id"], info["refresh_token"])
+            novo = tok.get("refresh_token")
+            if novo and novo != info["refresh_token"]:
+                try:
+                    _gravar_refresh(path, str(char_id), novo)
+                except OSError:
+                    pass  # segue com o access token em mãos; o próximo sync acusa
+                info["refresh_token"] = novo
+            txs = fetch_transactions(char_id, tok["access_token"])
             linha["lidas"] = len(txs)
             linha["novas"] = ledger.ingest(txs)
         except Exception as exc:  # token expirado, rede, escopo
