@@ -122,11 +122,14 @@ def _access(cid: int) -> str:
             novo = json.load(r)
         if novo.get("refresh_token") and novo["refresh_token"] != rec["refresh_token"]:
             store[str(cid)]["refresh_token"] = novo["refresh_token"]
-            tmp = ARQ_ESI + ".tmp"
+            # realpath: ARQ_ESI é symlink para a pasta sincronizada; os.replace
+            # sobre o link o trocaria por arquivo comum e mataria o sync.
+            destino = os.path.realpath(ARQ_ESI)
+            tmp = destino + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(store, f, indent=2)
             os.chmod(tmp, 0o600)
-            os.replace(tmp, ARQ_ESI)
+            os.replace(tmp, destino)
         _tokens[cid] = (novo["access_token"], agora + float(novo.get("expires_in") or 1200))
         return novo["access_token"]
 

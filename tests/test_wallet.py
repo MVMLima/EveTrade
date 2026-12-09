@@ -90,6 +90,23 @@ def test_sem_rotacao_nao_reescreve(tmp_path, sso):
     assert path.read_text() == antes
 
 
+def test_grava_atraves_de_symlink(tmp_path, sso):
+    """O caminho padrão vira symlink para a pasta sincronizada: gravar não pode
+    substituir o link por um arquivo comum."""
+    real = tmp_path / "sincronizada" / "eve_esi.json"
+    real.parent.mkdir()
+    _tokens(real.parent)
+    (real.parent / "eve_esi.json").replace(real)
+    link = tmp_path / "eve_esi.json"
+    link.symlink_to(real)
+    sso({"access_token": "at", "refresh_token": "novo", "expires_in": 1200})
+    ledger = WacLedger(str(tmp_path / "l.db"))
+
+    assert wallet.sync(ledger, link)[0]["erro"] == ""
+    assert link.is_symlink(), "o symlink foi substituído por arquivo comum"
+    assert json.loads(real.read_text())["111"]["refresh_token"] == "novo"
+
+
 def test_personagem_com_erro_nao_interrompe_os_outros(tmp_path, sso, monkeypatch):
     path = _tokens(tmp_path, chars=("111", "222"))
     sso({"access_token": "at", "expires_in": 1200})

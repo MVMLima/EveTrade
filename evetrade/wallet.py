@@ -46,7 +46,13 @@ def access_token(client_id: str, refresh_token: str) -> str:
 
 
 def _gravar_refresh(path: Path, char_id: str, novo: str) -> None:
-    """Troca só o refresh_token do personagem, preservando o resto do arquivo."""
+    """Troca só o refresh_token do personagem, preservando o resto do arquivo.
+
+    ``realpath`` importa: o caminho padrão pode ser um symlink para a pasta
+    sincronizada entre as máquinas, e ``os.replace`` sobre o link o trocaria
+    por um arquivo comum, matando a sincronização.
+    """
+    path = Path(os.path.realpath(path))
     store = json.loads(path.read_text(encoding="utf-8"))
     if store.get(char_id, {}).get("refresh_token") == novo:
         return
