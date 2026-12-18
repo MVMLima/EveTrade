@@ -69,6 +69,7 @@ from evetrade.core import calc_fee_rates as _calc_fee_rates  # noqa: E402
 from evetrade.core import filter_blacklist as _filter_blacklist  # noqa: E402
 from evetrade.core import history_stats as _history_stats  # noqa: E402
 from evetrade.core import order_min_volume as _order_min_volume  # noqa: E402
+from evetrade import ore as _ore_belt  # noqa: E402
 
 try:
     import matplotlib
@@ -6142,6 +6143,9 @@ class EVETradeApp(tk.Tk):
         self._cat_rows         = []   # lista filtrada atual
         self._cat_sort_state   = {}
         self._loading_cat      = False
+        # Cinturão — Survey Scanner
+        self._belt_result      = None
+        self._loading_belt     = False
         # Station Trader
         self._st_results       = []
         self._st_sort_state    = {}
@@ -6213,6 +6217,7 @@ class EVETradeApp(tk.Tk):
         self._tab_wac    = tk.Frame(nb, bg=COLORS["bg"])   # WAC / revenda x estoque
         self._tab_dados  = tk.Frame(nb, bg=COLORS["bg"])
         self._tab_ind_scan = tk.Frame(nb, bg=COLORS["bg"])  # Scanner de Industria
+        self._tab_belt = tk.Frame(nb, bg=COLORS["bg"])  # Cinturão (Survey Scanner)
 
         nb.add(self._tab_rotas,  text="  ROTAS  ")
         nb.add(self._tab_arb,    text="  ARBITRAGEM  ")
@@ -6243,6 +6248,7 @@ class EVETradeApp(tk.Tk):
         nb.add(self._tab_wac,    text="  WAC  ")
         nb.add(self._tab_dados,  text="  DADOS & CACHE  ")
         nb.add(self._tab_ind_scan, text="  IND. SCANNER  ")
+        nb.add(self._tab_belt, text="  CINTURÃO  ")
 
         self._build_tab_rotas()
         self._build_tab_arb()
@@ -6273,6 +6279,7 @@ class EVETradeApp(tk.Tk):
         self._build_tab_wac()
         self._build_tab_dados()
         self._build_tab_ind_scan()
+        self._build_tab_belt()
         self._setup_experimental_gate()
         # Tooltips e atalhos de teclado (após todos os widgets criados)
         self._setup_tooltips()
@@ -17065,6 +17072,282 @@ class EVETradeApp(tk.Tk):
         "qty_total":    "Qtd Prod.",
         "source":       "Fonte BP",
     }
+
+    # ── Aba CINTURÃO (Survey Scanner) ─────────────────────────────────────────
+
+    _BELT_BASE_LABELS = [
+        "NPC Jita 50%",
+        "Athanor 51%",
+        "Athanor + rig T2 55%",
+        "Tatara 52%",
+        "Tatara + rig T2 56%",
+    ]
+    _BELT_BASE_KEYS = ["npc", "athanor", "athanor_rig", "tatara", "tatara_rig"]
+
+    def _build_tab_belt(self):
+        p = self._tab_belt
+
+        top = tk.Frame(p, bg=COLORS["panel"],
+                       highlightbackground=COLORS["border"], highlightthickness=1)
+        top.pack(fill="x", padx=6, pady=(6, 2))
+
+        tk.Label(top, text="Cole o resultado do Survey Scanner (uma linha por asteroide):",
+                 bg=COLORS["panel"], fg=COLORS["header"],
+                 font=("Courier", 10, "bold")).pack(anchor="w", padx=6, pady=(4, 2))
+
+        txt_fr = tk.Frame(top, bg=COLORS["panel"])
+        txt_fr.pack(fill="x", padx=6, pady=(0, 4))
+        self._belt_text = tk.Text(
+            txt_fr, height=8, font=("Courier", 10),
+            bg=COLORS["border"], fg=COLORS["text"],
+            insertbackground=COLORS["text"], relief="flat", bd=2)
+        belt_vsb = ttk.Scrollbar(txt_fr, orient="vertical", command=self._belt_text.yview)
+        self._belt_text.configure(yscrollcommand=belt_vsb.set)
+        self._belt_text.pack(side="left", fill="both", expand=True)
+        belt_vsb.pack(side="right", fill="y")
+
+        par = tk.Frame(top, bg=COLORS["panel"])
+        par.pack(fill="x", padx=4, pady=(0, 4))
+        self._lbl(par, "Base de refino", 0, 0)
+        self._belt_base = self._combo(par, self._BELT_BASE_LABELS, 1, 0, width=22)
+        self._lbl(par, "Reprocessing", 0, 1)
+        self._belt_rep = self._entry(par, "5", 1, 1, width=5)
+        self._lbl(par, "Reprocessing Efficiency", 0, 2)
+        self._belt_eff = self._entry(par, "4", 1, 2, width=5)
+        self._lbl(par, "Skill do minério (todos)", 0, 3)
+        self._belt_ore = self._entry(par, "0", 1, 3, width=5)
+        self._lbl(par, "Imposto de refino %", 0, 4)
+        self._belt_rtax = self._entry(par, "5", 1, 4, width=6)
+        self._lbl(par, "Sales tax %", 0, 5)
+        self._belt_stax = self._entry(par, "3.375", 1, 5, width=7)
+
+        act = tk.Frame(p, bg=COLORS["bg"])
+        act.pack(fill="x", padx=6, pady=(2, 1))
+        self._belt_btn = tk.Button(
+            act, text=" ANALISAR ", command=self._belt_analisar,
+            bg=COLORS["accent"], fg="#000",
+            font=("Courier", 11, "bold"), relief="flat", cursor="hand2")
+        self._belt_btn.pack(side="left", padx=2)
+
+        self._belt_sum = tk.Label(
+            act, text="Cole o resultado do scanner e clique ANALISAR.",
+            bg=COLORS["bg"], fg=COLORS["green"],
+            font=("Courier", 10), anchor="w")
+        self._belt_sum.pack(side="left", padx=8)
+
+        cols = [
+            ("name",   "Minério",       210),
+            ("units",  "Un",             90),
+            ("m3",     "m³ cru",         90),
+            ("route",  "Rota",          110),
+            ("isk_m3", "ISK/m³",        100),
+            ("value",  "Valor (ISK)",   140),
+            ("share",  "Share %",        70),
+        ]
+        self._belt_tree = self._make_tree(p, cols, height=8)
+
+        det_fr = tk.Frame(p, bg=COLORS["panel"],
+                          highlightbackground=COLORS["border"], highlightthickness=1)
+        det_fr.pack(fill="both", expand=True, padx=6, pady=(2, 2))
+        self._belt_detail = tk.Text(
+            det_fr, height=10, font=("Courier", 10),
+            bg=COLORS["panel"], fg=COLORS["text"],
+            insertbackground=COLORS["text"], relief="flat", bd=2, wrap="word")
+        det_vsb = ttk.Scrollbar(det_fr, orient="vertical", command=self._belt_detail.yview)
+        self._belt_detail.configure(yscrollcommand=det_vsb.set, state="disabled")
+        self._belt_detail.pack(side="left", fill="both", expand=True)
+        det_vsb.pack(side="right", fill="y")
+
+        tk.Label(
+            p,
+            text="Refinar = estação de refino escolhida acima, vender minerais no book do Jita 4-4 · "
+                 "Comprimir = vender o minério comprimido no book do Jita 4-4 · "
+                 "preços ao vivo da ESI (cache 5 min)",
+            bg=COLORS["bg"], fg=COLORS["subtext"],
+            font=("Courier", 9), anchor="w").pack(fill="x", padx=6, pady=(0, 4))
+
+    def _belt_params(self):
+        """Lê os parâmetros da tela; retorna None (com aviso) se inválidos."""
+        try:
+            lbl = self._belt_base.get()
+            key = self._BELT_BASE_KEYS[self._BELT_BASE_LABELS.index(lbl)]
+            base_yield = _ore_belt.BASE_YIELDS[key]
+
+            def _int_field(var, name, lo=0, hi=5):
+                raw = var.get().strip().replace(",", ".")
+                if not raw:
+                    raise ValueError(f"{name} vazio")
+                val = float(raw)
+                if not val.is_integer():
+                    raise ValueError(f"{name} deve ser inteiro")
+                val = int(val)
+                if val < lo or val > hi:
+                    raise ValueError(f"{name} fora de {lo}-{hi}")
+                return val
+
+            def _pct_field(var, name, hi=100.0):
+                raw = var.get().strip().replace(",", ".")
+                if not raw:
+                    raise ValueError(f"{name} vazio")
+                val = float(raw)
+                if val < 0 or val > hi:
+                    raise ValueError(f"{name} fora de 0-{hi:g}")
+                return val / 100.0
+
+            params = {
+                "base_yield": base_yield,
+                "reprocessing": _int_field(self._belt_rep, "Reprocessing"),
+                "efficiency": _int_field(self._belt_eff, "Reprocessing Efficiency"),
+                "ore_skill": _int_field(self._belt_ore, "Skill do minério"),
+                "refine_tax": _pct_field(self._belt_rtax, "Imposto de refino"),
+                "sales_tax": _pct_field(self._belt_stax, "Sales tax"),
+            }
+        except (ValueError, TypeError) as exc:
+            messagebox.showinfo("Parâmetros inválidos", str(exc))
+            return None
+        return params
+
+    def _belt_set_busy(self, busy):
+        self._loading_belt = busy
+        if self._belt_btn.winfo_exists():
+            self._belt_btn.config(state="disabled" if busy else "normal")
+
+    def _belt_analisar(self):
+        texto = self._belt_text.get("1.0", "end").strip()
+        if not texto:
+            messagebox.showinfo("Cinturão", "Cole o resultado do Survey Scanner primeiro.")
+            return
+        params = self._belt_params()
+        if params is None:
+            return
+        self._belt_set_busy(True)
+        self._belt_sum.config(text="Analisando (catálogo SDE + livros do Jita)…",
+                              fg=COLORS["yellow"])
+
+        def _worker():
+            try:
+                res = _ore_belt.analyze_text(texto, params)
+            except Exception as exc:  # noqa: BLE001 — erro volta para a UI
+                self.after(0, lambda e=exc: self._belt_error(e))
+            else:
+                self.after(0, lambda r=res: self._belt_fill(r))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _belt_error(self, exc):
+        msg = str(exc) or exc.__class__.__name__
+        self._belt_set_busy(False)
+        try:
+            self._belt_sum.config(text=f"Erro: {msg}", fg=COLORS["red"])
+            messagebox.showerror("Erro na análise do cinturão", msg)
+        except tk.TclError:
+            pass
+
+    def _belt_fill(self, res):
+        self._belt_result = res
+        self._belt_set_busy(False)
+
+        route_lbl = {"refine": "REFINAR", "compress": "COMPRIMIR", "none": "SEM PREÇO"}
+        for row in self._belt_tree.get_children():
+            self._belt_tree.delete(row)
+        for idx, line in enumerate(res.get("lines", [])):
+            tag = "even" if idx % 2 == 0 else "odd"
+            tags = (tag, "hot") if line.get("rank") == 1 else (tag,)
+            self._belt_tree.insert(
+                "", "end",
+                values=(
+                    line["name"],
+                    self._fmt(line["units"], "int"),
+                    self._fmt(line["raw_m3"], "vol"),
+                    route_lbl.get(line["route"], line["route"].upper()),
+                    self._fmt(line["isk_per_m3"]),
+                    self._fmt(line["value"]),
+                    f"{line['value_share'] * 100:.1f}%",
+                ),
+                tags=tags,
+            )
+
+        tot = res.get("totals", {})
+        avisos = []
+        if tot.get("missing_price"):
+            avisos.append(f"sem preço: {len(tot['missing_price'])}")
+        if tot.get("incomplete"):
+            avisos.append(f"livro raso: {len(tot['incomplete'])}")
+        if res.get("errors"):
+            avisos.append(f"erros ESI: {len(res['errors'])}")
+        sum_txt = (
+            f"Valor: {self._fmt(tot.get('value', 0))} ISK | "
+            f"{self._fmt(tot.get('units', 0), 'int')} un | "
+            f"cru {self._fmt(tot.get('raw_m3', 0), 'vol')} m³ "
+            f"(comprimido {self._fmt(tot.get('compressed_m3', 0), 'vol')} m³) | "
+            f"refino {self._fmt(tot.get('value_refine', 0))} | "
+            f"comprimido {self._fmt(tot.get('value_compress', 0))}"
+        )
+        if avisos:
+            sum_txt += " | avisos: " + ", ".join(avisos)
+        self._belt_sum.config(text=sum_txt, fg=COLORS["green"])
+
+        params = res.get("params", {})
+        yield_pct = (params.get("yield_frac") or 0.0) * 100.0
+        out = []
+        out.append(
+            f"Rendimento de refino: {yield_pct:.2f}% "
+            f"(base {float(params.get('base_yield', 0)) * 100:.0f}%, "
+            f"reprocessing {params.get('reprocessing', 0)}, "
+            f"efficiency {params.get('efficiency', 0)}, "
+            f"ore skill {params.get('ore_skill', 0)}, "
+            f"refino {float(params.get('refine_tax', 0)) * 100:.3g}%, "
+            f"sales tax {float(params.get('sales_tax', 0)) * 100:.4g}%)"
+        )
+        out.append("")
+
+        mineral_names = {}
+        for line in res.get("lines", []):
+            parts = []
+            mins = line.get("refine", {}).get("minerals", [])
+            min_txt = []
+            for m in mins:
+                mineral_names[m["type_id"]] = m["name"]
+                min_txt.append(f"{self._fmt(m['units'], 'int')} {m['name']} "
+                               f"({self._fmt(m['net'])} ISK)")
+            parts.append("refinar: " + (", ".join(min_txt) if min_txt else "sem minerais"))
+            comp = line.get("compressed", {})
+            if comp.get("available"):
+                parts.append(
+                    f"comprimir: {self._fmt(line['units'], 'int')} un a "
+                    f"{self._fmt(comp.get('avg_price', 0))} "
+                    f"({self._fmt(comp.get('isk') or 0)} ISK)"
+                )
+            else:
+                parts.append(f"comprimir: indisponível ({comp.get('reason') or 'sem dado'})")
+            out.append(f"{line['name']} → " + " | ".join(parts))
+        out.append("")
+
+        minerais = tot.get("minerals", {}) or {}
+        if minerais:
+            itens = sorted(minerais.items(), key=lambda kv: (-kv[1], str(kv[0])))
+            bloco = " · ".join(
+                f"{mineral_names.get(tid, str(tid))} {self._fmt(qty, 'int')}"
+                for tid, qty in itens if qty
+            )
+            out.append("Minerais (se refinar tudo): " + bloco)
+
+        ignored = res.get("ignored", []) or []
+        if ignored:
+            out.append("")
+            out.append(f"Ignoradas: {len(ignored)} linha(s)")
+            for item in ignored:
+                out.append(f"  - {item.get('text', '')!r} ({item.get('reason', '')})")
+
+        errors = res.get("errors", {}) or {}
+        if errors:
+            out.append("")
+            out.append("Erros: " + ", ".join(f"{tid}: {msg}" for tid, msg in errors.items()))
+
+        self._belt_detail.config(state="normal")
+        self._belt_detail.delete("1.0", "end")
+        self._belt_detail.insert("1.0", "\n".join(out) + "\n")
+        self._belt_detail.config(state="disabled")
 
     def _build_tab_ind_scan(self):
         p = self._tab_ind_scan
