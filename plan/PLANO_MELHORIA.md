@@ -327,3 +327,43 @@ naquela máquina, que baixa os dias faltantes de ~12 mil itens.
 **Por que o sync normal não resolvia no notebook:** `sync_history_db` só busca
 dias MAIS NOVOS que o último registro de cada item. Item que entrou com uma linha
 de 27/11 já está "em dia" e nunca ganha histórico — daí o backfill separado.
+
+### Aba CINTURÃO — Survey Scanner (17/12/2026, branch `feat/scanner-cinturao`)
+
+Lê o texto do Survey Scanner (nome do minério + quantidade em unidades por asteroide,
+aceitando também lista simples e a colagem TAB com distância/volume) e responde quanto o
+cinturão vale, o que minerar primeiro e, por minério, se rende mais **refinar em Jita**
+(estação NPC 50%) ou **comprimir e vender o comprimido** — sempre no livro de compra do
+Jita 4-4 (ESI ao vivo), andando a escada de ordens (não o topo, não a média de 30d).
+
+- `evetrade/core/belt.py` (puro): `reprocess_yield`, `parse_survey`, `walk_buy_book`,
+  `compute_belt`. Refino por lote (`portion_size` = 100), piso por mineral; comprimir
+  preserva a contagem de unidades; shortfall quando o livro é raso (rota `incomplete`).
+- `evetrade/ore.py` (I/O, stdlib): catálogo SDE (invTypes, invTypeMaterials, invGroups,
+  invCategories — 187 minérios: categoria Asteroid, published, sem Ice/Compressed/Blueprint;
+  compressed_tid = "Compressed <nome>" no mesmo grupo, compressed_volume do próprio tipo) e
+  livros de compra da ESI paginados por `X-Pages`, filtrados em `60003760`, cache 300 s.
+- `tools/belt_report.py`: CLI (`--json`, `--base npc|athanor|athanor_rig|tatara|tatara_rig`,
+  skills e taxas); `format_report` em pt-BR.
+- Aba **CINTURÃO** em `eve_trade.py`: Text para colar o scanner, parâmetros (base de refino,
+  Reprocessing 5, Efficiency 4, skill do minério 0, imposto de refino 5%, sales tax 3,375% —
+  os níveis do Big Marc L), tree com rota/ISK/m³/valor/share e detalhe por minério.
+
+**Conferência independente (17/12/2026, 22:58):** cinturão sintético 100k Veldspar + 50k
+Scordite II-Grade + 20k Plagioclase + 10k Omber → total 3.894.857,12 ISK idêntico ao oráculo
+externo (livro ESI lido direto, sem passar pelo app): Omber 1.196.217,50 (comprimir, 199,37
+ISK/m³) · Scordite II 884.601,87 · Veldspar 1.079.301,25 · Plagioclase 734.736,50; refinar
+tudo 3.036.281,65. Kernite com 5/5/5 Athanor+rig vira REFINAR (171,52 vs 161,93 ISK/m³) —
+a rota certa muda com yield e livro. GUI conferida sob Xvfb (29 abas, 5 linhas com Kernite,
+headings e resumo corretos). Testes: 51 novos (28 belt + 14 ore + 9 CLI), 186 na suíte,
+ruff limpo.
+
+**Revisão independente (Claude CLI) e arbitragem:** apontou falha transitória de ESI sem
+retry e CSV do SDE vencido sem rede derrubando a aba — corrigidos (reconsulta única dos
+tipos que falharam; fallback para o CSV existente) e o resumo da aba passa a contar erros
+de ESI. A alegação de alta de que "100 crus viram 1 comprimido" foi **refutada** pelo
+próprio SDE: `Compressed Veldspar` tem `portionSize` 100, receita 400 Trit por 100
+comprimidas e volume 0,001 m³ (= 0,1/100), e o livro paga ~11 ISK/un contra ~1.500 ISK
+por 100 crus — 1:1 com volume 100× menor. Limitações aceitas: espaço como separador de
+milhar não cobre linha com distância sem unidade (linha vira `ignored`, não número
+errado), `min_volume` da ordem é ignorado e a skill de minério é uma só para todos.

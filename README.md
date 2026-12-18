@@ -7,7 +7,7 @@ Suite de três aplicações Python para análise de mercado e trading no EVE Onl
 ## Aplicações
 
 ### `eve_trade.py` — Trade Finder (aplicação principal)
-Interface principal com 28 abas. Por padrão aparecem 20 (o núcleo de uso diário); as demais ficam em grupos opcionais ativados na aba **Configurações**:
+Interface principal com 29 abas. Por padrão aparecem 21 (o núcleo de uso diário); as demais ficam em grupos opcionais ativados na aba **Configurações**:
 
 - **Laboratório**: Dashboard, Correlação, Spread Hist., Ciclos, Heatmap, Backtesting.
 - **Experimental**: AI Analista (sem validação estatística).
@@ -44,6 +44,7 @@ Todas as abas:
 | Station Trader | Scanner de oportunidades em estação |
 | Catálogo | Catálogo completo de itens |
 | Dados & Cache | Gerenciamento de downloads e banco histórico |
+| Cinturão | Valoração do Survey Scanner: o que minerar, refinar em Jita × vender comprimido |
 
 ### `eve_dashboard.py` — Market Terminal
 Dashboard estilo Bloomberg com atualização em tempo real:
@@ -114,7 +115,7 @@ EveTrade/
 ├── eve_route_map.py     # Mapa de rotas
 ├── eve_shopping_route.py# Rota de compras otimizada
 ├── tests/               # pytest offline (respostas calculadas à mão)
-├── tools/               # backtests: backtest_forecast.py, backtest_conviction.py
+├── tools/               # backtests + belt_report.py (relatório do cinturão)
 ├── docs/                # resultados publicados dos backtests
 ├── plan/                # plano de melhoria e status
 ├── pyproject.toml       # metadados, ruff, pytest
@@ -137,6 +138,7 @@ pytest                 # testes offline (não acessam ESI nem o banco local)
 ruff check .           # lint (completo em evetrade/, tests/, tools/; pyflakes nos eve_*.py)
 python tools/backtest_forecast.py --out docs/BACKTEST_PREVISAO.md
 python tools/backtest_conviction.py --out docs/BACKTEST_CONVICTION.md
+python tools/belt_report.py survey.txt   # relatório do Survey Scanner (ou --json)
 ```
 
 O CI do GitHub Actions roda `ruff` e `pytest` em Python 3.12 e 3.14 a cada push.
