@@ -1,5 +1,12 @@
 """Cálculos puros do EVE Trade Suite (ver evetrade/__init__.py)."""
 
+from .belt import (
+    BASE_YIELDS,
+    compute_belt,
+    parse_survey,
+    reprocess_yield,
+    walk_buy_book,
+)
 from .budget import RISK_DAYS, allocate_budget
 from .fees import calc_fee_rates
 from .history import calc_lucro_dia, history_stats
@@ -22,6 +29,7 @@ from .routes import (
 from .viability import mineral_opportunity, plan_lot
 
 __all__ = [
+    "BASE_YIELDS",
     "MAX_INT32",
     "MM_MAX_ASK_VS_AVG",
     "MM_MIN_BID_VS_AVG",
@@ -33,6 +41,7 @@ __all__ = [
     "calc_fee_rates",
     "calc_lucro_dia",
     "calculate_industry_cost",
+    "compute_belt",
     "execution_depth",
     "filter_blacklist",
     "find_routes",
@@ -42,7 +51,10 @@ __all__ = [
     "match_orders_granular",
     "mineral_opportunity",
     "order_min_volume",
+    "parse_survey",
     "plan_lot",
     "production_time_seconds",
+    "reprocess_yield",
     "select_by_volume",
+    "walk_buy_book",
 ]
