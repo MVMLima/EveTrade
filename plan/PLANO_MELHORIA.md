@@ -367,3 +367,52 @@ comprimidas e volume 0,001 m³ (= 0,1/100), e o livro paga ~11 ISK/un contra ~1.
 por 100 crus — 1:1 com volume 100× menor. Limitações aceitas: espaço como separador de
 milhar não cobre linha com distância sem unidade (linha vira `ignored`, não número
 errado), `min_volume` da ordem é ignorado e a skill de minério é uma só para todos.
+
+### Aba SELLING TOOL — réplica da planilha SquadB (22/12/2026, branch `feat/selling-tool`)
+
+Réplica do método da aba `3.SELLING TOOL` do `EVE ONLINE Excel workbook v1.6` (SquadB/
+CEOPyrex, CC BY 4.0): assets do personagem na estação → **menor sell na mesma estação** →
+preço proposto = `menor sell − degrau`, degrau **fixo por faixa** (0,1% do piso da faixa; IFS da
+planilha: ≥ 1 bi → 1.000.000; 100 mi → 100.000; 10 mi → 10.000; 1 mi → 1.000; 100 mil → 100;
+10 mil → 10; 1 mil → 1; 100 → 0,1; resto → 0,01) → statement `Nome    preço` (4 espaços, como a
+coluna M). Ex.: 999.999 ISK está na faixa ≥ 100 mil → degrau 100 (0,01% do preço).
+Receita é **bruta**: a planilha não desconta broker/sales tax em nenhuma fórmula.
+
+- `evetrade/core/sell_tool.py` (puro): `undercut_step`, `proposed_price`, `assets_at_station`,
+  `min_sell_at_station`, `sell_plan`, `format_price`, `format_statement`.
+- `evetrade/sell_tool.py` (I/O, stdlib): token do personagem (SSO com persistência da rotação
+  do refresh token: realpath + mkstemp 0600 + replace, cache curto do access token), assets
+  paginados por `X-Pages`, menor sell por tipo na estação NPC (`/markets/{region}/orders`
+  filtrado por `location_id`), livro de estrutura (`station_id ≥ 10^12`) baixado **uma vez**
+  inteiro (`/markets/structures/{id}/` só aceita `page`, não `type_id` — conferido no openapi
+  da ESI) e filtrado localmente; retry com backoff para 420/429/5xx; nomes do SDE
+  (`invTypes.csv`) com fallback `POST /universe/names/` para tipo ausente do CSV. Erro de ESI
+  por tipo é marcado na linha (`error` + `totals.itens_com_erro`) e sai da conta de «sem preço».
+- `tools/sell_tool.py`: CLI (`--char`, `--praca`, `--estacao`, `--regiao`, `--orders CSV`,
+  `--sep planilha|tab`, `--top N`, `--json`); estação de hub conhecido resolve a região,
+  estação desconhecida fora de estrutura exige `--regiao` (sem default silencioso).
+- Aba **SELLING TOOL** em `eve_trade.py`: combo de personagem (tokens), praça (HUB_STATIONS),
+  station_id editável, botão RECARREGAR (limpa cache), tree Item/Qtd/Menor sell/Degrau/Preço
+  proposto/Receita bruta, statement em Text e botão COPIAR. A região sai do station_id quando
+  ele é um hub conhecido. Não entram naves montadas (`is_singleton`) nem quantidade ≤ 0.
+
+**Conferência independente (22/12/2026, 16:27):** LuaLilika em Jita 4-4 → 6 itens, 12 un,
+receita bruta 823.310 ISK; conferido na ESI direto (sem o app): 98229 menor sell 93.940
+(proposto 93.930) · Merlin (603) 165.900 (proposto 165.800) · 4 boosters AIR sem ordem de
+venda na estação (0 ordens confirmadas). O tipo 98229 (Basic 'Brainfreeze' Cerebral
+Accelerator) não existe no `invTypes.csv` de 25/11 — o fallback da ESI resolveu o nome.
+Estrutura L-VXTK (1038918568988, Big Marc L): 80 tipos no hangar, 8 ordens no livro da
+estrutura, nenhuma dos itens → 80 "sem preço" (correto; a estrutura não é mercado).
+GUI conferida sob Xvfb com linha sintética (tags, statement, resumo) e caminho real (6 linhas).
+Testes: 50 novos (42 motor/dados + 8 CLI), 236 na suíte, ruff limpo.
+
+**Revisão independente (Claude CLI, 22/12/2026):** apontou 17 itens; aplicados os de peso —
+livro de estrutura baixado uma vez (o endpoint não aceita `type_id`; o código repetia o livro
+inteiro por tipo), retry 420/429/5xx, assets por `X-Pages` (a heurística `len<1000` quebrava
+quando o total era múltiplo de 1000), `mkstemp` 0600 + cache de access token, `personagens()`
+tolera entrada torta no `eve_esi.json`, nome vazio no SDE dispara o fallback, erro de ESI
+marcado por linha, CLI sem fallback silencioso de região e `--char` validado contra os tokens,
+botão RECARREGAR na aba. Corrigida a redação do degrau: é fixo por faixa (0,1% do piso), não
+0,1% do preço — 999.999 ISK leva degrau 100. Não aceito: 404 de livro como erro (a ESI devolve
+404 para página sem ordens), filtro de `location_flag` nos assets (a planilha também não
+filtra; `Deliveries` no hangar ainda é vendável).

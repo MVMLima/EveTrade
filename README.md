@@ -45,6 +45,7 @@ Todas as abas:
 | Catálogo | Catálogo completo de itens |
 | Dados & Cache | Gerenciamento de downloads e banco histórico |
 | Cinturão | Valoração do Survey Scanner: o que minerar, refinar em Jita × vender comprimido |
+| Selling Tool | Réplica do 3.SELLING TOOL da planilha SquadB: assets na estação → menor sell da mesma estação → preço proposto (menor sell − degrau fixo da faixa) → statement `Nome    preço` |
 
 ### `eve_dashboard.py` — Market Terminal
 Dashboard estilo Bloomberg com atualização em tempo real:
@@ -115,7 +116,7 @@ EveTrade/
 ├── eve_route_map.py     # Mapa de rotas
 ├── eve_shopping_route.py# Rota de compras otimizada
 ├── tests/               # pytest offline (respostas calculadas à mão)
-├── tools/               # backtests + belt_report.py (relatório do cinturão)
+├── tools/               # backtests + belt_report.py + sell_tool.py (planilha SquadB)
 ├── docs/                # resultados publicados dos backtests
 ├── plan/                # plano de melhoria e status
 ├── pyproject.toml       # metadados, ruff, pytest
@@ -139,6 +140,7 @@ ruff check .           # lint (completo em evetrade/, tests/, tools/; pyflakes n
 python tools/backtest_forecast.py --out docs/BACKTEST_PREVISAO.md
 python tools/backtest_conviction.py --out docs/BACKTEST_CONVICTION.md
 python tools/belt_report.py survey.txt   # relatório do Survey Scanner (ou --json)
+python tools/sell_tool.py --char "Big Marc L" --praca "Jita 4-4"   # Selling Tool (assets → preço proposto)
 ```
 
 O CI do GitHub Actions roda `ruff` e `pytest` em Python 3.12 e 3.14 a cada push.
@@ -178,6 +180,29 @@ total_cost   = materiais + job_gross + SCC + facility
 ```
 
 Materiais resolvidos em 5 camadas: cache SQLite → SDE local (`.bz2`) → Fuzzwork typematerials → Fuzzwork blueprint API → hardcoded.
+
+---
+
+## Selling Tool — réplica do `3.SELLING TOOL` da planilha SquadB
+
+Motor em `evetrade/core/sell_tool.py` (puro) + camada de dados em `evetrade/sell_tool.py`
+(tokens ESI, assets, livro da estação, nomes do SDE). Aba **SELLING TOOL** no app e CLI
+`tools/sell_tool.py`.
+
+- **Regra do preço:** `menor sell na mesma estação − degrau`, com degrau **fixo por faixa**
+  (0,1% do piso da faixa): ≥ 1 bi → 1.000.000; 100 mi → 100.000; 10 mi → 10.000; 1 mi → 1.000;
+  100 mil → 100; 10 mil → 10; 1 mil → 1; 100 → 0,1; resto → 0,01 — a coluna `MARK DOWN` da
+  planilha. Não é 0,1% do preço: 999.999 ISK cai na faixa ≥ 100 mil e leva degrau 100 (0,01%).
+- **Receita é bruta** (`preço × quantidade`): a planilha não desconta broker fee nem sales tax.
+- **Filtros do nosso lado:** não entram naves montadas (`is_singleton`) nem quantidade ≤ 0
+  (BPO vem −1). O livro da **região** mistura praças e citadel, então o menor sell é filtrado
+  por `location_id == estação`; em estrutura (`station_id ≥ 10¹²`) usa o livro da própria
+  estrutura (exige token com `esi-markets.structure_markets.v1` e acesso do personagem).
+- Nome que não existe no `invTypes.csv` local cai em `POST /universe/names/` (tipo novo de
+  evento). Item sem ordem de venda na estação entra na lista como «sem preço» e fica fora do
+  statement.
+- `--orders CSV` usa o CSV de `download_region_orders` em vez de consultar a ESI — cuidado com
+  a idade do snapshot: em 22/12/2026 o mesmo item dava 4,3 mi no CSV de 08/12 e 93.940 ao vivo.
 
 ---
 

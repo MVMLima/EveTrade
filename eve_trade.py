@@ -70,6 +70,8 @@ from evetrade.core import filter_blacklist as _filter_blacklist  # noqa: E402
 from evetrade.core import history_stats as _history_stats  # noqa: E402
 from evetrade.core import order_min_volume as _order_min_volume  # noqa: E402
 from evetrade import ore as _ore_belt  # noqa: E402
+from evetrade import sell_tool as _sell_tool  # noqa: E402
+from evetrade.core.sell_tool import format_statement as _sell_statement  # noqa: E402
 
 try:
     import matplotlib
@@ -6218,6 +6220,7 @@ class EVETradeApp(tk.Tk):
         self._tab_dados  = tk.Frame(nb, bg=COLORS["bg"])
         self._tab_ind_scan = tk.Frame(nb, bg=COLORS["bg"])  # Scanner de Industria
         self._tab_belt = tk.Frame(nb, bg=COLORS["bg"])  # Cinturão (Survey Scanner)
+        self._tab_sell = tk.Frame(nb, bg=COLORS["bg"])  # Selling Tool (planilha SquadB)
 
         nb.add(self._tab_rotas,  text="  ROTAS  ")
         nb.add(self._tab_arb,    text="  ARBITRAGEM  ")
@@ -6249,6 +6252,7 @@ class EVETradeApp(tk.Tk):
         nb.add(self._tab_dados,  text="  DADOS & CACHE  ")
         nb.add(self._tab_ind_scan, text="  IND. SCANNER  ")
         nb.add(self._tab_belt, text="  CINTURÃO  ")
+        nb.add(self._tab_sell, text="  SELLING TOOL  ")
 
         self._build_tab_rotas()
         self._build_tab_arb()
@@ -6280,6 +6284,7 @@ class EVETradeApp(tk.Tk):
         self._build_tab_dados()
         self._build_tab_ind_scan()
         self._build_tab_belt()
+        self._build_tab_sell()
         self._setup_experimental_gate()
         # Tooltips e atalhos de teclado (após todos os widgets criados)
         self._setup_tooltips()
@@ -17083,6 +17088,220 @@ class EVETradeApp(tk.Tk):
         "Tatara + rig T2 56%",
     ]
     _BELT_BASE_KEYS = ["npc", "athanor", "athanor_rig", "tatara", "tatara_rig"]
+
+    def _build_tab_sell(self):
+        """SELLING TOOL — réplica do 3.SELLING TOOL da planilha SquadB v1.6.
+
+        Assets do personagem na estação → menor sell na MESMA estação → preço
+        proposto (menor sell − degrau fixo da faixa, 0,1% do piso) →
+        statement ``Nome    preço``.
+        """
+        p = self._tab_sell
+        self._sell_res = None
+        self._sell_stmt_txt = ""
+
+        fr = tk.Frame(p, bg=COLORS["panel"],
+                      highlightbackground=COLORS["border"], highlightthickness=1)
+        fr.pack(fill="x", padx=6, pady=(6, 2))
+
+        try:
+            chars = _sell_tool.personagens()
+        except Exception as _e:
+            log.debug("sell_tool personagens: %s", _e)
+            chars = []
+        self._sell_char_ids = [c["id"] for c in chars]
+        labels = [f"{c['nome']} ({c['id']})" for c in chars] or ["(sem token ESI)"]
+        self._sell_char_labels = labels
+
+        self._lbl(fr, "Personagem:", 0, 0)
+        self._sell_char = self._combo(fr, labels, 1, 0, width=26)
+
+        self._lbl(fr, "Praça (região do livro):", 0, 1)
+        pracas = list(HUB_STATIONS.keys())
+        self._sell_praca = self._combo(fr, pracas, 1, 1, width=22)
+        self._sell_praca.trace_add("write", lambda *_: self._sell_praca_mudou())
+
+        self._lbl(fr, "Estação (station_id):", 0, 2)
+        self._sell_station = self._entry(fr, str(HUB_STATIONS[pracas[0]][0]), 1, 2, width=16)
+
+        self._sell_btn = tk.Button(
+            fr, text=" ANALISAR ", command=self._sell_analisar,
+            bg=COLORS["accent"], fg="#000",
+            font=("Courier", 11, "bold"), relief="flat", cursor="hand2")
+        self._sell_btn.grid(row=1, column=3, padx=6, pady=(0, 6))
+        tk.Button(fr, text=" RECARREGAR ", command=self._sell_recarregar,
+                  bg=COLORS["border"], fg=COLORS["yellow"],
+                  font=("Courier", 11), relief="flat", cursor="hand2"
+                  ).grid(row=1, column=4, padx=4, pady=(0, 6))
+
+        tk.Label(fr,
+                 text="Menor sell na MESMA estação  |  preço proposto = menor sell − degrau fixo "
+                      "da faixa (0,1% do piso)  |  receita bruta (sem taxa)",
+                 bg=COLORS["panel"], fg=COLORS["subtext"], font=("Courier", 9)
+                 ).grid(row=0, column=3, columnspan=2, padx=4, sticky="w")
+
+        bar = tk.Frame(p, bg=COLORS["bg"])
+        bar.pack(fill="x", padx=6, pady=(0, 2))
+        self._sell_sum = tk.Label(
+            bar, text="Escolha o personagem e a estação e clique ANALISAR.",
+            bg=COLORS["bg"], fg=COLORS["subtext"], font=("Courier", 10), anchor="w")
+        self._sell_sum.pack(side="left")
+
+        self._sell_tree = self._make_tree(p, [
+            ("item",  "Item",           300),
+            ("qtd",   "Qtd",             80),
+            ("min",   "Menor sell",     110),
+            ("step",  "Degrau",          90),
+            ("price", "Preço proposto", 120),
+            ("rev",   "Receita bruta",  130),
+        ], height=10)
+        self._sell_tree.tag_configure("sem", foreground=COLORS["subtext"])
+
+        st_fr = tk.Frame(p, bg=COLORS["panel"],
+                         highlightbackground=COLORS["border"], highlightthickness=1)
+        st_fr.pack(fill="both", expand=True, padx=6, pady=(2, 2))
+        cab = tk.Frame(st_fr, bg=COLORS["panel"])
+        cab.pack(fill="x", padx=6, pady=(4, 2))
+        tk.Label(cab, text="STATEMENT (Nome    preço — pronto para colar):",
+                 bg=COLORS["panel"], fg=COLORS["header"],
+                 font=("Courier", 10, "bold")).pack(side="left")
+        tk.Button(cab, text=" COPIAR ", command=self._sell_copiar,
+                  bg=COLORS["border"], fg=COLORS["yellow"],
+                  font=("Courier", 10), relief="flat", cursor="hand2").pack(side="right")
+
+        self._sell_stmt = tk.Text(
+            st_fr, height=8, font=("Courier", 10),
+            bg=COLORS["border"], fg=COLORS["text"],
+            insertbackground=COLORS["text"], relief="flat", bd=2, wrap="word")
+        stsb = ttk.Scrollbar(st_fr, orient="vertical", command=self._sell_stmt.yview)
+        self._sell_stmt.configure(yscrollcommand=stsb.set, state="disabled")
+        self._sell_stmt.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=(0, 6))
+        stsb.pack(side="right", fill="y", pady=(0, 6), padx=(0, 4))
+
+        tk.Label(
+            p,
+            text="Fonte: ESI (assets + livro da estação). Em estrutura o livro é o da própria "
+                 "estrutura e exige token com escopo de structure markets.",
+            bg=COLORS["bg"], fg=COLORS["subtext"], font=("Courier", 9), anchor="w"
+            ).pack(fill="x", padx=6, pady=(0, 4))
+
+    def _sell_praca_mudou(self):
+        praca = self._sell_praca.get()
+        if praca in HUB_STATIONS:
+            self._sell_station.set(str(HUB_STATIONS[praca][0]))
+
+    @staticmethod
+    def _sell_region(station: int, praca: str) -> int:
+        """Região do livro da estação: a do hub, se for um; senão a da praça.
+
+        A estação editável pode não ser a do combo (ex.: colar o ID de Amarr com a
+        praça ainda em Jita). O livro regional certo sai do ID da estação quando
+        ele é um hub conhecido; caso contrário vale a praça escolhida.
+        """
+        for nome_hub, (sid_h, _lab) in HUB_STATIONS.items():
+            if int(sid_h) == int(station):
+                return REGIONS.get(nome_hub, 10000002)
+        return REGIONS.get(praca, 10000002)
+
+    def _sell_recarregar(self):
+        """Limpa o cache (assets/preço 300 s) e refaz a análise."""
+        _sell_tool.limpar_cache()
+        self._sell_analisar()
+
+    def _sell_set_busy(self, busy):
+        self._sell_loading = busy
+        if self._sell_btn.winfo_exists():
+            self._sell_btn.config(state="disabled" if busy else "normal")
+
+    def _sell_analisar(self):
+        if not self._sell_char_ids:
+            messagebox.showinfo("Selling Tool", "Nenhum personagem com token ESI.")
+            return
+        try:
+            idx = self._sell_char_labels.index(self._sell_char.get())
+            char_id = self._sell_char_ids[idx]
+        except (ValueError, IndexError):
+            messagebox.showinfo("Selling Tool", "Escolha o personagem.")
+            return
+        try:
+            station = int(str(self._sell_station.get()).strip())
+        except ValueError:
+            messagebox.showinfo("Selling Tool", "Station ID inválido.")
+            return
+        praca = self._sell_praca.get()
+        region = self._sell_region(station, praca)
+
+        self._sell_set_busy(True)
+        self._sell_sum.config(text="Consultando assets e livro da estação…",
+                              fg=COLORS["yellow"])
+
+        def _worker():
+            try:
+                res = _sell_tool.analyze(char_id, station, region)
+            except Exception as exc:  # noqa: BLE001 — erro volta para a UI
+                self.after(0, lambda e=exc: self._sell_error(e))
+            else:
+                self.after(0, lambda r=res: self._sell_fill(r))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _sell_error(self, exc):
+        msg = str(exc) or exc.__class__.__name__
+        self._sell_set_busy(False)
+        try:
+            self._sell_sum.config(text=f"Erro: {msg}", fg=COLORS["red"])
+            messagebox.showerror("Erro no Selling Tool", msg)
+        except tk.TclError:
+            pass
+
+    def _sell_fill(self, res):
+        self._sell_res = res
+        self._sell_set_busy(False)
+        tree = self._sell_tree
+        for iid in tree.get_children():
+            tree.delete(iid)
+        for i, row in enumerate(res.get("lines", [])):
+            tags = ("even" if i % 2 == 0 else "odd",)
+            if row["price"] is None:
+                tags = tags + ("sem",)
+            tree.insert("", "end", tags=tags, values=(
+                row["name"],
+                self._fmt(row["quantity"], "int"),
+                "—" if row["min_sell"] is None else self._fmt(row["min_sell"]),
+                "—" if row["step"] is None else self._fmt(row["step"]),
+                "—" if row["price"] is None else self._fmt(row["price"]),
+                "—" if row["revenue"] is None else self._fmt(row["revenue"]),
+            ))
+
+        self._sell_stmt_txt = _sell_statement(res.get("lines", []))
+        self._sell_stmt.config(state="normal")
+        self._sell_stmt.delete("1.0", "end")
+        self._sell_stmt.insert("1.0", self._sell_stmt_txt)
+        self._sell_stmt.config(state="disabled")
+
+        tot = res.get("totals", {})
+        txt = (f"{tot.get('itens', 0)} itens | {self._fmt(tot.get('unidades', 0), 'int')} un | "
+               f"receita bruta {self._fmt(tot.get('receita_bruta', 0))} ISK | estação "
+               f"{res.get('station_id')} | região {res.get('region_id')} | {res.get('gerado', '')}")
+        if tot.get("itens_sem_preco"):
+            txt += f" | sem ordem: {tot['itens_sem_preco']} itens ({tot['unidades_sem_preco']} un)"
+        if tot.get("itens_com_erro"):
+            txt += f" | com erro de ESI: {tot['itens_com_erro']} item(ns)"
+        if res.get("errors"):
+            primeiro = next(iter(res["errors"].items()))
+            txt += f" | erro {primeiro[0]}: {primeiro[1]}"
+            if len(res["errors"]) > 1:
+                txt += f" (+{len(res['errors']) - 1})"
+        self._sell_sum.config(text=txt, fg=COLORS["green"])
+
+    def _sell_copiar(self):
+        if not self._sell_stmt_txt:
+            return
+        self.clipboard_clear()
+        self.clipboard_append(self._sell_stmt_txt)
+        self.update_idletasks()
+        self._sell_sum.config(text="Statement copiado para a área de transferência.",
+                              fg=COLORS["green"])
 
     def _build_tab_belt(self):
         p = self._tab_belt
