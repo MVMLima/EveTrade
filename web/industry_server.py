@@ -13,6 +13,7 @@ Rotas:
   GET  /api/blueprint?tid=..   materiais do blueprint/produto + preços
   GET  /api/personagens        lista de personagens (tokens em ~/.hermes/.secrets/eve_esi.json)
   GET  /api/lote?char=..       BPO/BPC do personagem já calculados (custo, venda, lucro)
+  GET  /api/estoque?char=..    hangar do personagem item a item, com piso por blueprint
   POST /api/calc               custo total a partir dos materiais retornados
 """
 import argparse
@@ -64,14 +65,28 @@ TOKEN_URL = "https://login.eveonline.com/v2/oauth/token"
 ESI_URL = "https://esi.evetech.net/latest"
 TTL_BPS = 300        # lista de blueprints do personagem
 TTL_PRECO = 600      # preço por type_id (Fuzzwork, agregado da estação)
+TTL_ATIVOS = 300     # assets do personagem (estoque)
 TAXA_VENDA_PADRAO = 3.4   # % — venda no book de compra não paga broker, só sales tax
 MARGEM_MIN_PADRAO = 0.0   # % — margem mínima sobre o custo no piso de venda
+
+# Locais que contam como "disponível" para um job em Outuni sem hauling.
+JITA_4_4 = 60003760
+OUTUNI = 1052142332335
+
+# Só estas categorias podem ter receita de blueprint. O resto (mineral, PI,
+# salvage, skill) não chega a consultar o SDE — antes, 148 itens sem receita
+# custavam ~0,6 s cada em fallback de rede e a rota levava 88 s.
+CATEGORIAS_MANUFATURAVEIS = frozenset({
+    "Module", "Ship", "Charge", "Drone", "Deployable", "Fighter",
+    "Structure", "Subsystem",
+})
 
 _lock_auth = threading.RLock()
 _tokens: dict = {}       # cid -> (access_token, expira_em)
 _bps_cache: dict = {}    # cid -> (ts, lista)
 _precos_cache: dict = {}  # tid -> (ts, {sell_min, buy_max})
 _locais_cache: dict = {}  # location_id -> nome
+_ativos_cache: dict = {}  # cid -> (ts, lista de assets)
 
 
 def _personagens() -> list:
@@ -202,6 +217,19 @@ def _params(q: dict) -> dict:
     }
 
 
+def _piso_un(custo_un: float, p: dict) -> int:
+    """Preço bruto mínimo que devolve custo + margem, líquido de sales tax.
+
+    Ceil porque o book não aceita centavo e piso arredondado para baixo vira
+    prejuízo de 1 ISK por unidade. Compartilhado por /api/lote e /api/estoque
+    para as duas telas nunca divergirem na mesma fórmula.
+    """
+    if not custo_un or p["taxa_venda"] >= 100:
+        return 0
+    return math.ceil(custo_un * (1 + p["margem"] / 100.0)
+                     / (1 - p["taxa_venda"] / 100.0))
+
+
 def _lote(cid: int, p: dict) -> dict:
     """BPO/BPC do personagem, cada um já com custo, venda e lucro calculados.
 
@@ -273,12 +301,7 @@ def _lote(cid: int, p: dict) -> dict:
         custo_un = res["cost_per_unit"]
         lucro_un = venda * (1 - p["taxa_venda"] / 100.0) - custo_un if venda else 0.0
         unidades = res.get("product_qty_total") or 0
-        # Piso de venda por unidade: preço BRUTO (antes da sales tax) que devolve
-        # o custo do lote com a margem pedida. Ceil porque o book não aceita
-        # centavo e piso arredondado para baixo vira prejuízo de 1 ISK/unidade.
-        piso_un = (math.ceil(custo_un * (1 + p["margem"] / 100.0)
-                             / (1 - p["taxa_venda"] / 100.0))
-                   if custo_un and p["taxa_venda"] < 100 else 0)
+        piso_un = _piso_un(custo_un, p)
         sell_min = mercado.get("sell_min", 0.0)
         linhas.append({
             "bp_tid": bp_tid,
@@ -327,6 +350,167 @@ def _lote(cid: int, p: dict) -> dict:
                    "margem": p["margem"], "runs_bpo": p["runs_bpo"]},
         "gerado": time.strftime("%d/%m %H:%M:%S"),
     }
+
+
+def _ativos(cid: int) -> list:
+    """Assets do personagem, paginados (a ESI devolve no máximo 1000 por página)."""
+    with _lock:
+        item = _ativos_cache.get(cid)
+        if item and time.time() - item[0] < TTL_ATIVOS:
+            return item[1]
+    dados, pagina = [], 1
+    while pagina <= 20:
+        lote = _esi_auth(f"/characters/{cid}/assets/?page={pagina}", cid)
+        dados.extend(lote)
+        if len(lote) < 1000:
+            break
+        pagina += 1
+    with _lock:
+        _ativos_cache[cid] = (time.time(), dados)
+    return dados
+
+
+def _estoque(cid: int, p: dict) -> dict:
+    """Hangar do personagem item a item, com o piso vindo do blueprint de cada um.
+
+    Receita sai do cache de blueprints e do índice SDE local — os dois sem rede.
+    O fallback do `fetch_blueprint_materials` (Fuzzwork) NÃO entra aqui: dos 211
+    itens manufaturáveis do Big Marc L, 148 são variantes sem blueprint (Compact,
+    Scoped, Enduring…) e cada tentativa custava ~0,6 s, levando a rota a 88 s.
+    """
+    ativos = _ativos(cid)
+    indices = _indices()
+    sci = indices.get(p["sistema"], {}).get("manufacturing")
+    if sci is None:
+        raise ValueError("Sistema sem índice de manufatura na ESI.")
+    if p["sci"] not in (None, ""):
+        sci = float(p["sci"]) / 100.0
+
+    grupos, montadas = {}, 0
+    for a in ativos:
+        if a.get("is_singleton"):
+            montadas += 1          # nave montada não volta ao mercado como unidade
+            continue
+        qtd = int(a.get("quantity") or 0)
+        if qtd <= 0:               # BPO vem com quantity -1
+            continue
+        tid = int(a.get("type_id") or 0)
+        if not tid:
+            continue
+        g = grupos.setdefault(tid, {"total": 0, "jita": 0, "fabrica": 0, "fora": 0})
+        g["total"] += qtd
+        loc = int(a.get("location_id") or 0)
+        if loc == JITA_4_4:
+            g["jita"] += qtd
+        elif loc == OUTUNI:
+            g["fabrica"] += qtd
+        else:
+            g["fora"] += qtd
+
+    itens = _itens()
+    _nomes(list(grupos))
+    nomes = {t: (itens.get(t, {}).get("name") or str(t)) for t in grupos}
+    categorias = {t: (itens.get(t, {}).get("category_name") or "") for t in grupos}
+    # Blueprint não é item de venda: BPO/BPC entram como asset e, se passassem,
+    # a receita do próprio blueprint apareceria como se fosse produto.
+    for t in [t for t in grupos
+              if categorias[t] == "Blueprint" or nomes[t].endswith(" Blueprint")]:
+        grupos.pop(t, None)
+
+    me_por_bp = {}
+    for b in _blueprints(cid):
+        bp = int(b["type_id"])
+        me_por_bp[bp] = max(me_por_bp.get(bp, 0), int(b.get("material_efficiency") or 0))
+
+    receitas = {}
+    for t in grupos:
+        if categorias.get(t) not in CATEGORIAS_MANUFATURAVEIS:
+            continue
+        r = et._bp_cache_get(t, 1) or et._sde_lookup(t, 1)
+        if r and r.get("materials"):
+            receitas[t] = r
+
+    tids_preco = set(grupos)
+    for r in receitas.values():
+        tids_preco.update(m["type_id"] for m in r["materials"])
+    precos = _precos(sorted(tids_preco))
+    adj = _adj_prices()
+
+    linhas = []
+    for tid, g in grupos.items():
+        r = receitas.get(tid)
+        custo_un = piso = None
+        me, me_origem = 0, "sem receita"
+        if r:
+            bp_tid = int(r.get("bp_tid") or 0)
+            me = me_por_bp.get(bp_tid, 0)
+            me_origem = "blueprint do personagem" if bp_tid in me_por_bp else "ME0 (sem blueprint)"
+            material = [{"type_id": m["type_id"], "quantity": m["quantity"],
+                         "unit_price": precos.get(m["type_id"], {}).get("sell_min", 0.0)}
+                        for m in r["materials"]]
+            res = et.calculate_industry_cost(
+                materials=material,
+                product_qty=max(1, int(r.get("qty_per_run") or 1)),
+                facility_tax=p["taxa"] / 100.0,
+                system_cost_index=sci,
+                adjusted_prices=adj,
+                me_level=me,
+                runs=1,
+                structure_mat_bonus=p["bmat"] / 100.0,
+                structure_job_bonus=p["bjob"] / 100.0,
+                alpha_clone_tax=ALPHA_CLONE_TAX if p["alpha"] else 0.0,
+            )
+            custo_un = res["cost_per_unit"]
+            piso = _piso_un(custo_un, p)
+
+        mercado = precos.get(tid, {})
+        venda = mercado.get("sell_min", 0.0)
+        compra = mercado.get("buy_max", 0.0)
+        lucro = (compra * (1 - p["taxa_venda"] / 100.0) - custo_un
+                 if custo_un and compra else None)
+        linhas.append({
+            "prod_tid": tid,
+            "prod_name": nomes.get(tid, str(tid)),
+            "categoria": categorias.get(tid) or "",
+            "qtd": g["total"],
+            "qtd_jita": g["jita"],
+            "qtd_fabrica": g["fabrica"],
+            "qtd_fora": g["fora"],
+            "me": me if r else None,
+            "me_origem": me_origem,
+            "custo_un": round(custo_un, 2) if custo_un else None,
+            "piso_un": piso or None,
+            "venda": round(venda, 2),
+            "compra": round(compra, 2),
+            "abaixo_piso": bool(venda and piso and venda < piso),
+            "lucro_un": round(lucro, 2) if lucro is not None else None,
+            "roi_pct": round(100 * lucro / custo_un, 1)
+                       if (lucro is not None and custo_un) else None,
+            "valor": round(g["total"] * (piso or venda or compra or 0)),
+            "tem_receita": bool(r),
+        })
+
+    linhas.sort(key=lambda x: (not x["tem_receita"], -(x["valor"] or 0)))
+    return {
+        "personagem": {"id": cid, "nome": dict((c["id"], c["nome"]) for c in _personagens())
+                       .get(cid, str(cid))},
+        "itens": linhas,
+        "resumo": {
+            "tipos": len(linhas),
+            "unidades": sum(x["qtd"] for x in linhas),
+            "jita": sum(x["qtd_jita"] for x in linhas),
+            "fabrica": sum(x["qtd_fabrica"] for x in linhas),
+            "fora": sum(x["qtd_fora"] for x in linhas),
+            "naves_montadas": montadas,
+            "sem_receita": sum(1 for x in linhas if not x["tem_receita"]),
+        },
+        "params": {"sistema": p["sistema"], "sci": round(sci * 100, 3),
+                   "taxa": p["taxa"], "bmat": p["bmat"], "bjob": p["bjob"],
+                   "alpha": p["alpha"], "taxa_venda": p["taxa_venda"],
+                   "margem": p["margem"]},
+        "gerado": time.strftime("%d/%m %H:%M:%S"),
+    }
+
 
 DIR_DADOS = os.path.expanduser("~/.local/share/evetrade")
 ARQ_USO = os.path.join(DIR_DADOS, "industria_uso.json")
@@ -579,6 +763,12 @@ class Handler(BaseHTTPRequestHandler):
                 if cid <= 0:
                     raise ValueError("Informe o personagem (char=<character_id>).")
                 self._json(200, _lote(cid, _params(q)))
+            elif url.path == "/api/estoque":
+                q = parse_qs(url.query)
+                cid = int(q.get("char", ["0"])[0] or 0)
+                if cid <= 0:
+                    raise ValueError("Informe o personagem (char=<character_id>).")
+                self._json(200, _estoque(cid, _params(q)))
             elif url.path == "/api/blueprint":
                 q = parse_qs(url.query)
                 tid = int(q.get("tid", ["0"])[0])
@@ -636,6 +826,10 @@ def _aquecer() -> None:
         for c in _personagens():
             try:
                 _lote(c["id"], _params({}))
+            except Exception:
+                continue
+            try:
+                _estoque(c["id"], _params({}))
             except Exception:
                 continue
     except Exception:
